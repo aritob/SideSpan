@@ -7,7 +7,7 @@
 ![macOS 13+ Intel](https://img.shields.io/badge/macOS-13%2B%20x86__64-0078D4)
 [![GPL-3.0 License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
-**v1.1.0 下载**（即将发布）：[Windows 安装包](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-Setup-1.1.0-x64.exe) · [Windows 便携包](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-Portable-1.1.0-win-x64.zip) · [macOS DMG](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-1.1.0-x86_64.dmg) · [SHA-256 校验清单](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SHA256SUMS.txt) · [全部发布版本](https://github.com/aritob/SideSpan/releases)
+**v1.1.0 下载**：[Windows 安装包](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-Setup-1.1.0-x64.exe) · [Windows 便携包](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-Portable-1.1.0-win-x64.zip) · [macOS DMG](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-1.1.0-x86_64.dmg) · [SHA-256 校验清单](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SHA256SUMS.txt) · [全部发布版本](https://github.com/aritob/SideSpan/releases)
 
 ---
 
