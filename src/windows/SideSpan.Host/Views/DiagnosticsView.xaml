@@ -7,10 +7,49 @@
             <StackPanel Spacing="4">
                 <TextBlock Text="维护与诊断" Style="{StaticResource TitleTextBlockStyle}" />
                 <TextBlock
-                    Text="导出脱敏日志、打开本地数据目录、安全卸载或彻底退出程序。"
+                    Text="查看运行环境详情、导出脱敏日志、打开数据目录或彻底退出程序。"
                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     TextWrapping="Wrap" />
             </StackPanel>
+
+            <!-- Environment Details Card (migrated from Home for concise 3-line Home cards) -->
+            <Border
+                Padding="16"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8">
+                <StackPanel Spacing="10">
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="28" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Glyph="&#xE9D9;" FontSize="20" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Text="运行环境详情" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                            <TextBlock Text="包含直连网卡、IPv4/IPv6 Link-Local、mDNS 与虚拟屏状态。"
+                                       Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                        </StackPanel>
+                        <Button Grid.Column="2" Content="复制信息" Click="OnCopyDetailsClick" VerticalAlignment="Center" />
+                    </Grid>
+                    <Border
+                        Padding="12"
+                        Background="{ThemeResource ControlFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6">
+                        <TextBlock
+                            x:Name="EnvironmentDetailsText"
+                            FontFamily="Cascadia Mono, Consolas"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            IsTextSelectionEnabled="True"
+                            TextWrapping="Wrap" />
+                    </Border>
+                </StackPanel>
+            </Border>
 
             <!-- Diagnostics Card -->
             <Border
@@ -25,7 +64,7 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <FontIcon Glyph="&#xE9D9;" FontSize="20" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <FontIcon Glyph="&#xE90F;" FontSize="20" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                         <TextBlock Text="故障诊断" Style="{StaticResource BodyStrongTextBlockStyle}" />
                         <TextBlock Text="导出的诊断日志会自动隐藏管理员凭据、PIN、私钥与敏感配置内容。"
@@ -35,31 +74,6 @@
                         <Button Content="导出脱敏日志" Click="OnExportLogsClick" />
                         <Button Content="打开数据目录" Click="OnOpenDataDirClick" />
                     </StackPanel>
-                </Grid>
-            </Border>
-
-            <!-- Uninstall Card -->
-            <Border
-                Padding="16"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="1"
-                CornerRadius="8">
-                <Grid ColumnSpacing="20">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="28" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <FontIcon Glyph="&#xE74D;" FontSize="20" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                        <TextBlock Text="卸载 SideSpan" Style="{StaticResource BodyStrongTextBlockStyle}" />
-                        <TextBlock x:Name="UninstallDescText"
-                                   Text="安全恢复主屏、清理开机自启与快捷方式，并移除本程序。"
-                                   Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                    </StackPanel>
-                    <Button Grid.Column="2" Content="卸载程序" Click="OnUninstallClick" VerticalAlignment="Center"
-                            AutomationProperties.Name="卸载 SideSpan" />
                 </Grid>
             </Border>
 

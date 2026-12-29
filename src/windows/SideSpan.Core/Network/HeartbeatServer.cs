@@ -11,7 +11,10 @@ public sealed record HeartbeatPacket(
     string Type,
     long Seq,
     string SessionId,
-    bool WantStream);
+    bool WantStream,
+    int? Width = null,
+    int? Height = null,
+    int? Fps = null);
 
 public sealed record HeartbeatAckPayload(
     long Seq,
@@ -20,7 +23,10 @@ public sealed record HeartbeatAckPayload(
     int SunshinePort,
     int HttpsPort,
     string HostUuid,
-    string State);
+    string State,
+    int? ActiveWidth = null,
+    int? ActiveHeight = null,
+    int? ActiveFps = null);
 
 public sealed record HeartbeatMessageEvent(
     HeartbeatPacket Packet,
@@ -224,18 +230,7 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
     /// </summary>
     public async Task PushAckToActivePeerAsync(HeartbeatAckPayload ack, CancellationToken ct = default)
     {
-        string ackJson = JsonSerializer.Serialize(new
-        {
-            type = "ack",
-            seq = ack.Seq,
-            vddActive = ack.VddActive,
-            streamReady = ack.StreamReady,
-            sunshinePort = ack.SunshinePort,
-            httpsPort = ack.HttpsPort,
-            hostUuid = ack.HostUuid,
-            state = ack.State
-        }) + "\n";
-        byte[] bytes = Encoding.UTF8.GetBytes(ackJson);
+        byte[] bytes = Encoding.UTF8.GetBytes(SerializeAck(ack));
 
         IPEndPoint? peerV4, peerV6;
         lock (_peerLock)
@@ -248,6 +243,25 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
             await TrySendAsync(_sockV4, bytes, peerV4, ct);
         if (peerV6 != null && _sockV6 != null)
             await TrySendAsync(_sockV6, bytes, peerV6, ct);
+    }
+
+    public static string SerializeAck(HeartbeatAckPayload ack)
+    {
+        var dict = new Dictionary<string, object?>
+        {
+            ["type"] = "ack",
+            ["seq"] = ack.Seq,
+            ["vddActive"] = ack.VddActive,
+            ["streamReady"] = ack.StreamReady,
+            ["sunshinePort"] = ack.SunshinePort,
+            ["httpsPort"] = ack.HttpsPort,
+            ["hostUuid"] = ack.HostUuid,
+            ["state"] = ack.State
+        };
+        if (ack.ActiveWidth.HasValue) dict["activeWidth"] = ack.ActiveWidth.Value;
+        if (ack.ActiveHeight.HasValue) dict["activeHeight"] = ack.ActiveHeight.Value;
+        if (ack.ActiveFps.HasValue) dict["activeFps"] = ack.ActiveFps.Value;
+        return JsonSerializer.Serialize(dict) + "\n";
     }
 
     private async Task ReceiveLoopAsync(Socket sock, bool isV6, CancellationToken ct)
@@ -287,18 +301,7 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
                             var ack = await handler.Invoke(evt);
                             if (ack != null)
                             {
-                                string ackJson = JsonSerializer.Serialize(new
-                                {
-                                    type = "ack",
-                                    seq = ack.Seq,
-                                    vddActive = ack.VddActive,
-                                    streamReady = ack.StreamReady,
-                                    sunshinePort = ack.SunshinePort,
-                                    httpsPort = ack.HttpsPort,
-                                    hostUuid = ack.HostUuid,
-                                    state = ack.State
-                                }) + "\n";
-                                await TrySendAsync(sock, Encoding.UTF8.GetBytes(ackJson), remoteEp, ct);
+                                await TrySendAsync(sock, Encoding.UTF8.GetBytes(SerializeAck(ack)), remoteEp, ct);
                             }
                         }
                         break;
@@ -379,7 +382,10 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
             long seq = root.TryGetProperty("seq", out var seqProp) && seqProp.TryGetInt64(out long s) ? s : 0;
             string sid = root.TryGetProperty("sessionId", out var sidProp) && sidProp.ValueKind == JsonValueKind.String ? sidProp.GetString() ?? "" : "";
             bool want = root.TryGetProperty("wantStream", out var wProp) && wProp.ValueKind == JsonValueKind.True;
-            return new HeartbeatPacket(type, seq, sid, want);
+            int? width = root.TryGetProperty("width", out var wp) && wp.TryGetInt32(out int wVal) && wVal >= 640 && wVal <= 7680 ? wVal : null;
+            int? height = root.TryGetProperty("height", out var hp) && hp.TryGetInt32(out int hVal) && hVal >= 480 && hVal <= 4320 ? hVal : null;
+            int? fps = root.TryGetProperty("fps", out var fp) && fp.TryGetInt32(out int fVal) && fVal >= 24 && fVal <= 240 ? fVal : null;
+            return new HeartbeatPacket(type, seq, sid, want, width, height, fps);
         }
         catch (JsonException)
         {

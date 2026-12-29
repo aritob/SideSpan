@@ -4,18 +4,20 @@ using SideSpan.Core.Network;
 using SideSpan.Core.Orchestration;
 using SideSpan.Core.Storage;
 using SideSpan.Core.Streaming;
+using SideSpan.Core.Update;
 
 namespace SideSpan.Host.ViewModels;
 
 public sealed record HostStatusSnapshot(
     HostState State,
     string Headline,
+    string ModeTag,
     string Subtitle,
-    string DetailLine,
-    string AdapterSummary,
+    string EngineHeadline,
+    string EngineTag,
+    string EngineSubtitle,
+    string EnvironmentDetails,
     string DirectIPv4,
-    string VddSummary,
-    string SunshineSummary,
     bool IsHealthy,
     bool IsWarning);
 
@@ -39,9 +41,14 @@ public sealed class HostUiState
     private HostState _state = HostState.WaitingForMac;
     private string _stateReason = "waiting";
     private string _directIPv4 = "192.168.88.1";
-    private string _adapterSummary = "自动检测中…";
-    private string _vddSummary = "检测中…";
-    private string _sunshineSummary = "端口 48989 · 隔离私有实例 · 零干扰原有配置";
+    private string _adapterName = "以太网";
+    private bool _adapterUp = true;
+    private string _adapterIPv6 = "fe80::";
+    private string _vddFriendly = "VDD by MTT";
+    private bool _vddDetected;
+    private bool _vddActive;
+    private string _activeModeTag = "2560×1600 @ 60Hz";
+    private string _sunshineEncoder = "auto";
 
     public HostUiState(
         AppPaths paths,
@@ -70,7 +77,7 @@ public sealed class HostUiState
     public HostSettingsStore SettingsStore => _settingsStore;
     public DiagnosticLogger Logger => _logger;
     public bool IsIsolated => _isIsolated;
-    public string AppVersionText => $"v{typeof(HostUiState).Assembly.GetName().Version?.ToString(3) ?? "1.0.0"}";
+    public string AppVersionText => $"v{typeof(HostUiState).Assembly.GetName().Version?.ToString(3) ?? "1.1.0"}";
     public string DirectIPv4 => _directIPv4;
     public string LastPairedDeviceName => string.IsNullOrWhiteSpace(_settings.LastPairedDeviceName) ? "MacBook" : _settings.LastPairedDeviceName;
     public bool AutoStartEnabled => _settings.AutoStartEnabled;
@@ -158,9 +165,14 @@ public sealed class HostUiState
         _state = HostState.Streaming;
         _stateReason = "preview";
         _directIPv4 = "192.168.88.1";
-        _adapterSummary = "以太网 · 已连接 · IPv4 192.168.88.1 · IPv6 fe80::93da:d860:8c52:19ba%21";
-        _vddSummary = "VDD by MTT (2560×1600 @ 60Hz) · 已启用";
-        _sunshineSummary = "端口 48989 · 隔离私有实例（nvenc）· 零干扰原有配置";
+        _adapterName = "以太网";
+        _adapterUp = true;
+        _adapterIPv6 = "fe80::93da:d860:8c52:19ba%21";
+        _vddDetected = true;
+        _vddActive = true;
+        _vddFriendly = "VDD by MTT";
+        _activeModeTag = "2560×1600 @ 60Hz";
+        _sunshineEncoder = "nvenc";
         RaiseSnapshot();
     }
 
@@ -176,20 +188,25 @@ public sealed class HostUiState
             var adapter = DirectAdapterSelector.FindDirectAdapter(_settings.PreferredAdapterName);
             if (adapter != null)
             {
+                _adapterName = adapter.Name;
+                _adapterUp = adapter.IsUp;
                 _directIPv4 = adapter.IPv4Address?.ToString() ?? "192.168.88.1";
-                string v6 = adapter.IPv6LinkLocalAddress?.ToString() ?? "未获取";
-                _adapterSummary = $"{adapter.Name} · {(adapter.IsUp ? "已连接" : "未插线")} · IPv4 {_directIPv4} · IPv6 {v6}";
+                _adapterIPv6 = adapter.IPv6LinkLocalAddress?.ToString() ?? "未获取";
             }
             else
             {
-                _adapterSummary = "未检测到直连千兆有线网卡";
+                _adapterName = "未检测到有线网口";
+                _adapterUp = false;
+                _adapterIPv6 = "无";
             }
 
             var all = DisplayTopology.Enumerate(activeOnly: false);
             var vdd = all.FirstOrDefault(DisplayManager.BuildMatcher(null, null));
-            _vddSummary = vdd == null
-                ? "未检测到 Virtual Display Driver (MttVDD)"
-                : $"{vdd.FriendlyName} (2560×1600 @ 60Hz) · {(vdd.IsActive ? "已启用" : "待机中")}";
+            _vddDetected = vdd != null;
+            _vddActive = vdd?.IsActive ?? false;
+            _vddFriendly = vdd?.FriendlyName ?? "Virtual Display Driver (MttVDD)";
+            if (vdd != null && vdd.IsActive && vdd.Width > 0 && vdd.Height > 0)
+                _activeModeTag = $"{vdd.Width}×{vdd.Height} @ {Math.Round(vdd.RefreshHz):0}Hz";
         }
         catch (Exception ex)
         {
@@ -200,16 +217,32 @@ public sealed class HostUiState
 
     public HostStatusSnapshot CurrentSnapshot()
     {
-        (string head, string sub, bool healthy, bool warn) = _state switch
+        (string head, string modeTag, string sub, bool healthy, bool warn) = _state switch
         {
-            HostState.Streaming => ("扩展副屏运行中", "2560×1600 @ 60Hz · HEVC 4:4:4 · 主屏保持原生高刷", true, false),
-            HostState.ActivatingDisplay => ("正在准备副屏", "正在唤醒虚拟屏并绑定隔离串流实例…", false, true),
-            HostState.Recovering => ("正在恢复主屏", $"正在停止串流并拉回离屏窗口（{_stateReason}）", false, true),
-            HostState.Faulted => ("异常需处理", $"原因：{_stateReason}。请点击「恢复主屏」或导出脱敏日志。", false, true),
-            HostState.WaitingForMac => ("等待 Mac 连接", "mDNS _sidespan._udp.local 已在直连有线口广播", true, false),
-            _ => ("服务待机", "等待启动", false, false)
+            HostState.Streaming => ("运行中", _activeModeTag, $"{_adapterName}已连接 · 扩展模式", true, false),
+            HostState.ActivatingDisplay => ("正在准备副屏", "", "正在唤醒虚拟屏并绑定串流实例", false, true),
+            HostState.Recovering => ("正在恢复主屏", "", "正在停止串流并拉回离屏窗口", false, true),
+            HostState.Faulted => ("异常需处理", "", "请点击「恢复主屏」或前往维护与诊断导出日志", false, true),
+            HostState.WaitingForMac => ("等待 Mac 连接", "", $"{_adapterName}{(_adapterUp ? "已连接" : "未插线")} · 自动发现就绪", true, false),
+            _ => ("服务待机", "", "等待启动", false, false)
         };
-        return new HostStatusSnapshot(_state, head, sub, _adapterSummary, _adapterSummary, _directIPv4, _vddSummary, _sunshineSummary, healthy, warn);
+
+        string engHead = _vddDetected ? (_vddActive ? "就绪（运行中）" : "就绪（待机）") : "未检测到 VDD";
+        string engTag = _vddDetected ? $"VDD {_activeModeTag}" : "需要安装 MttVDD";
+        string engSub = $"端口 48989 · 隔离运行（{_sunshineEncoder}）";
+
+        string details = string.Join(Environment.NewLine, [
+            $"SideSpan Windows {AppVersionText}",
+            $"网卡：{_adapterName}（{(_adapterUp ? "已连接" : "未插线")}）",
+            $"IPv4：{_directIPv4}",
+            $"IPv6 Link-Local：{_adapterIPv6}",
+            $"mDNS 广播：_sidespan._udp.local.",
+            $"虚拟屏：{_vddFriendly}（{(_vddDetected ? (_vddActive ? "已启用" : "待机") : "未检测到")}，{_activeModeTag}）",
+            $"私有串流端口：HTTP 48989 / WebUI 48990 / 心跳 UDP 48995",
+            $"状态机：{_state} ({_stateReason})"
+        ]);
+
+        return new HostStatusSnapshot(_state, head, modeTag, sub, engHead, engTag, engSub, details, _directIPv4, healthy, warn);
     }
 
     public async Task<(bool Ok, string Message)> RestorePrimaryAsync()
@@ -267,6 +300,9 @@ public sealed class HostUiState
             return (false, $"配对异常：{ex.Message}");
         }
     }
+
+    public Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken ct = default)
+        => UpdateChecker.CheckLatestAsync(AppVersionText, ct: ct);
 
     public (bool Ok, string Message) ExportRedactedLogs(string targetFilePath)
     {

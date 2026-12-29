@@ -1,6 +1,5 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using SideSpan.Host.Services;
 using SideSpan.Host.ViewModels;
 
 namespace SideSpan.Host.Views;
@@ -14,19 +13,8 @@ public sealed partial class HomeView : UserControl
     {
         _state = state;
         InitializeComponent();
-        AboutVersionText.Text = _state.AppVersionText;
         LoadFromState();
         _state.SnapshotChanged += snap => DispatcherQueue.TryEnqueue(() => ApplySnapshot(snap));
-    }
-
-    public string AboutVersionLabel => AboutVersionText.Text;
-
-    public void ScrollToTop() => PageScroll.ChangeView(null, 0, null, disableAnimation: true);
-
-    public void ScrollToBottom()
-    {
-        PageScroll.UpdateLayout();
-        PageScroll.ChangeView(null, PageScroll.ScrollableHeight, null, disableAnimation: true);
     }
 
     public void LoadFromState()
@@ -35,13 +23,6 @@ public sealed partial class HomeView : UserControl
         try
         {
             SideCombo.SelectedIndex = _state.VirtualDisplaySide == "left" ? 1 : 0;
-            AutoStartToggle.IsOn = _state.AutoStartEnabled;
-            ThemeCombo.SelectedIndex = _state.ThemePreference switch
-            {
-                "light" => 1,
-                "dark" => 2,
-                _ => 0
-            };
             PopulateAdapters();
             ApplySnapshot(_state.CurrentSnapshot());
         }
@@ -49,21 +30,6 @@ public sealed partial class HomeView : UserControl
         {
             _loading = false;
         }
-    }
-
-    public void SyncThemeCombo(string theme)
-    {
-        _loading = true;
-        try
-        {
-            ThemeCombo.SelectedIndex = theme switch
-            {
-                "light" => 1,
-                "dark" => 2,
-                _ => 0
-            };
-        }
-        finally { _loading = false; }
     }
 
     private void PopulateAdapters()
@@ -80,10 +46,12 @@ public sealed partial class HomeView : UserControl
     public void ApplySnapshot(HostStatusSnapshot snap)
     {
         StatusHeadlineText.Text = snap.Headline;
+        StatusModeTagText.Text = snap.ModeTag;
         StatusSubtitleText.Text = snap.Subtitle;
-        AdapterDetailText.Text = snap.AdapterSummary;
-        VddStatusText.Text = snap.VddSummary;
-        SunshineStatusText.Text = snap.SunshineSummary;
+
+        EngineHeadlineText.Text = snap.EngineHeadline;
+        EngineTagText.Text = snap.EngineTag;
+        EngineSubtitleText.Text = snap.EngineSubtitle;
 
         HealthyIcon.Visibility = snap.IsHealthy ? Visibility.Visible : Visibility.Collapsed;
         WarnIcon.Visibility = snap.IsWarning ? Visibility.Visible : Visibility.Collapsed;
@@ -143,32 +111,6 @@ public sealed partial class HomeView : UserControl
     {
         if (_loading || AdapterCombo.SelectedItem is not string choice) return;
         _state.SetPreferredAdapter(choice);
-    }
-
-    private void OnAutoStartToggled(object sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        var (ok, msg) = _state.SetAutoStart(AutoStartToggle.IsOn);
-        ShowFeedback(msg, ok ? InfoBarSeverity.Success : InfoBarSeverity.Error);
-    }
-
-    private void OnThemeChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loading || ThemeCombo.SelectedItem is not ComboBoxItem item) return;
-        string theme = item.Tag as string ?? "system";
-        _state.SetTheme(theme);
-    }
-
-    private void OnStartMenuShortcutClick(object sender, RoutedEventArgs e)
-    {
-        var (ok, msg) = ShortcutHelper.CreateStartMenuShortcut(_state.IsIsolated);
-        ShowFeedback(msg, ok ? InfoBarSeverity.Success : InfoBarSeverity.Error);
-    }
-
-    private void OnDesktopShortcutClick(object sender, RoutedEventArgs e)
-    {
-        var (ok, msg) = ShortcutHelper.CreateDesktopShortcut(_state.IsIsolated);
-        ShowFeedback(msg, ok ? InfoBarSeverity.Success : InfoBarSeverity.Error);
     }
 
     private void OnFeedbackClosed(InfoBar sender, InfoBarClosedEventArgs args)

@@ -25,7 +25,7 @@
             </StackPanel>
         </Grid>
 
-        <!-- Left Collapsible NavigationView (3 symmetric tabs) -->
+        <!-- Left Collapsible NavigationView (exact 5 tabs matching macOS order) -->
         <NavigationView
             x:Name="Navigation"
             Grid.Row="1"
@@ -37,9 +37,19 @@
             Background="Transparent"
             SelectionChanged="OnNavigationChanged">
             <NavigationView.MenuItems>
-                <NavigationViewItem x:Name="HomeTab" Content="主页" Tag="home">
+                <NavigationViewItem x:Name="ConnectTab" Content="连接" Tag="connect">
                     <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE80F;" />
+                        <FontIcon Glyph="&#xE839;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="GeneralTab" Content="通用" Tag="general">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE713;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="DiagnosticsTab" Content="维护与诊断" Tag="diagnostics">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE90F;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
                 <NavigationViewItem x:Name="InstallMacTab" Content="安装 Mac 端" Tag="install">
@@ -47,9 +57,9 @@
                         <FontIcon Glyph="&#xE896;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="DiagnosticsTab" Content="维护与诊断" Tag="diagnostics">
+                <NavigationViewItem x:Name="AboutTab" Content="关于" Tag="about">
                     <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE90F;" />
+                        <FontIcon Glyph="&#xE946;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
             </NavigationView.MenuItems>

@@ -37,6 +37,33 @@ public sealed class DisplayManager : IDisplayManager
         return active.Any(matcher);
     }
 
+    /// <summary>
+    /// Builds deduplicated 3-level safe mode fallback chain:
+    /// 1) Requested (width, height, fps)
+    /// 2) Same resolution at 60 Hz
+    /// 3) Safe baseline 2560x1600 @ 60 Hz
+    /// </summary>
+    public static IReadOnlyList<(uint Width, uint Height, uint RefreshHz)> BuildFallbackModeCandidates(
+        uint requestedWidth,
+        uint requestedHeight,
+        uint requestedRefreshHz,
+        uint safeWidth = 2560,
+        uint safeHeight = 1600,
+        uint safeRefreshHz = 60)
+    {
+        var list = new List<(uint, uint, uint)>(3);
+        void AddUnique(uint w, uint h, uint hz)
+        {
+            if (w < 640 || h < 480 || hz < 24) return;
+            if (!list.Contains((w, h, hz))) list.Add((w, h, hz));
+        }
+
+        AddUnique(requestedWidth, requestedHeight, requestedRefreshHz);
+        AddUnique(requestedWidth, requestedHeight, 60);
+        AddUnique(safeWidth, safeHeight, safeRefreshHz);
+        return list;
+    }
+
     public DisplayEnableResult EnsureVirtualDisplayActive(DisplayEnableOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -45,11 +72,14 @@ public sealed class DisplayManager : IDisplayManager
             var matcher = BuildMatcher(options.TargetMonitorDevicePath, options.MatchSubstring);
             var activeBefore = DisplayTopology.Enumerate(activeOnly: true);
 
-            // Idempotency guard: if target virtual display is ALREADY active, do NOT re-apply SetDisplayConfig (prevents validate=87).
+            // Idempotency guard: if target virtual display is ALREADY active at matching mode, skip SetDisplayConfig.
             var existingActive = activeBefore.FirstOrDefault(matcher);
-            if (existingActive != null)
+            if (existingActive != null &&
+                existingActive.Width == options.Width &&
+                existingActive.Height == options.Height &&
+                Math.Abs(existingActive.RefreshHz - options.RefreshHz) <= 1.0)
             {
-                _logger?.Debug("Display", $"Virtual display already active (idempotent no-op): {existingActive.MonitorDevicePath}");
+                _logger?.Debug("Display", $"Virtual display already active at matching mode (idempotent no-op): {existingActive.MonitorDevicePath} {existingActive.Width}x{existingActive.Height}@{existingActive.RefreshHz}Hz");
                 return new DisplayEnableResult(
                     Success: true,
                     AlreadyActive: true,
@@ -59,33 +89,83 @@ public sealed class DisplayManager : IDisplayManager
                     Message: "Virtual display is already active.");
             }
 
-            var (basePaths, baseModes) = DisplayTopology.QueryRaw(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
-            var (newPaths, newModes, target) = DisplayTopology.BuildExtendTopologyWithTargetMode(
-                basePaths,
-                baseModes,
-                matcher,
-                options.Side,
-                options.Width,
-                options.Height,
-                options.RefreshHz);
+            var (rawBasePaths, rawBaseModes) = DisplayTopology.QueryRaw(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+            var basePaths = rawBasePaths;
+            var baseModes = rawBaseModes;
 
-            var baseFlags = SET_DISPLAY_CONFIG_FLAGS.SDC_USE_SUPPLIED_DISPLAY_CONFIG | SET_DISPLAY_CONFIG_FLAGS.SDC_ALLOW_CHANGES;
-            var (valCode, appCode) = DisplayTopology.ValidateAndApply(newPaths, newModes, baseFlags, apply: true);
-
-            bool ok = valCode == 0 && appCode == 0;
-            if (!ok)
+            // If target is already active at a different resolution/Hz, exclude its old path before re-adding at new mode.
+            if (existingActive != null)
             {
-                _logger?.Error("Display", $"Enable virtual display failed: validate={valCode}, apply={appCode}, path={target.MonitorDevicePath}");
-                return new DisplayEnableResult(false, false, valCode, appCode, target,
-                    $"SetDisplayConfig failed (validate={valCode}, apply={appCode}).");
+                var filteredPaths = new List<Windows.Win32.Devices.Display.DISPLAYCONFIG_PATH_INFO>();
+                var filteredModes = new List<Windows.Win32.Devices.Display.DISPLAYCONFIG_MODE_INFO>();
+                for (int i = 0; i < rawBasePaths.Length && i < activeBefore.Count; i++)
+                {
+                    if (string.Equals(activeBefore[i].MonitorDevicePath, existingActive.MonitorDevicePath, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var p = rawBasePaths[i];
+                    uint sIdx = p.sourceInfo.Anonymous.modeInfoIdx;
+                    if (sIdx != DisplayTopology.InvalidModeIndex && sIdx < rawBaseModes.Length)
+                    {
+                        p.sourceInfo.Anonymous.modeInfoIdx = (uint)filteredModes.Count;
+                        filteredModes.Add(rawBaseModes[sIdx]);
+                    }
+                    uint tIdx = p.targetInfo.Anonymous.modeInfoIdx;
+                    if (tIdx != DisplayTopology.InvalidModeIndex && tIdx < rawBaseModes.Length)
+                    {
+                        p.targetInfo.Anonymous.modeInfoIdx = (uint)filteredModes.Count;
+                        filteredModes.Add(rawBaseModes[tIdx]);
+                    }
+                    filteredPaths.Add(p);
+                }
+                basePaths = filteredPaths.ToArray();
+                baseModes = filteredModes.ToArray();
             }
 
-            var activeAfter = DisplayTopology.Enumerate(activeOnly: true);
-            var resolved = activeAfter.FirstOrDefault(e =>
-                string.Equals(e.MonitorDevicePath, target.MonitorDevicePath, StringComparison.OrdinalIgnoreCase)) ?? target;
+            var candidates = BuildFallbackModeCandidates(options.Width, options.Height, options.RefreshHz);
+            var baseFlags = SET_DISPLAY_CONFIG_FLAGS.SDC_USE_SUPPLIED_DISPLAY_CONFIG | SET_DISPLAY_CONFIG_FLAGS.SDC_ALLOW_CHANGES;
 
-            _logger?.Info("Display", $"Virtual display enabled: {resolved.MonitorDevicePath} {resolved.Width}x{resolved.Height}@{resolved.RefreshHz}Hz pos=({resolved.PositionX},{resolved.PositionY})");
-            return new DisplayEnableResult(true, false, valCode, appCode, resolved, "Virtual display enabled.");
+            int lastVal = -1, lastApp = -1;
+            DisplayEntry? lastTarget = null;
+            for (int c = 0; c < candidates.Count; c++)
+            {
+                var (candW, candH, candHz) = candidates[c];
+                var (newPaths, newModes, target) = DisplayTopology.BuildExtendTopologyWithTargetMode(
+                    basePaths,
+                    baseModes,
+                    matcher,
+                    options.Side,
+                    candW,
+                    candH,
+                    candHz);
+
+                var (valCode, appCode) = DisplayTopology.ValidateAndApply(newPaths, newModes, baseFlags, apply: true);
+                lastVal = valCode;
+                lastApp = appCode;
+                lastTarget = target;
+
+                if (valCode == 0 && appCode == 0)
+                {
+                    var activeAfter = DisplayTopology.Enumerate(activeOnly: true);
+                    var resolved = activeAfter.FirstOrDefault(e =>
+                        string.Equals(e.MonitorDevicePath, target.MonitorDevicePath, StringComparison.OrdinalIgnoreCase)) ?? target;
+
+                    bool fellBack = candW != options.Width || candH != options.Height || candHz != options.RefreshHz;
+                    if (fellBack)
+                        _logger?.Warn("Display", $"Requested {options.Width}x{options.Height}@{options.RefreshHz}Hz unsupported; safely fell back to {resolved.Width}x{resolved.Height}@{resolved.RefreshHz}Hz.");
+                    else
+                        _logger?.Info("Display", $"Virtual display enabled: {resolved.MonitorDevicePath} {resolved.Width}x{resolved.Height}@{resolved.RefreshHz}Hz pos=({resolved.PositionX},{resolved.PositionY})");
+
+                    return new DisplayEnableResult(
+                        true, false, valCode, appCode, resolved,
+                        fellBack ? $"Fallback to {resolved.Width}x{resolved.Height}@{resolved.RefreshHz:0}Hz." : "Virtual display enabled.");
+                }
+
+                _logger?.Warn("Display", $"Candidate mode {candW}x{candH}@{candHz}Hz failed (validate={valCode}, apply={appCode}); trying fallback if available.");
+            }
+
+            _logger?.Error("Display", $"Enable virtual display failed after {candidates.Count} candidate(s): validate={lastVal}, apply={lastApp}");
+            return new DisplayEnableResult(false, false, lastVal, lastApp, lastTarget,
+                $"SetDisplayConfig failed (validate={lastVal}, apply={lastApp}).");
         }
     }
 

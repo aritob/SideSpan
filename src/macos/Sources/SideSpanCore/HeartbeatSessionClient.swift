@@ -3,22 +3,35 @@ import Network
 
 public protocol HeartbeatTransportProtocol: AnyObject {
     var onEvent: ((HeartbeatEvent) -> Void)? { get set }
-    func start(host: String, port: UInt16, sessionId: String, wantStream: Bool) -> Bool
+    func start(host: String, port: UInt16, sessionId: String, wantStream: Bool, width: Int?, height: Int?, fps: Int?) -> Bool
     func setWantStream(_ wantStream: Bool)
     func sendByeAndStop()
     func sendSleepAndStop()
     func stop()
 }
 
-/// JSON codec strictly aligned to PLAN007 Windows SideSpan.Core HeartbeatServer contract.
+public extension HeartbeatTransportProtocol {
+    func start(host: String, port: UInt16, sessionId: String, wantStream: Bool) -> Bool {
+        return start(host: host, port: port, sessionId: sessionId, wantStream: wantStream, width: nil, height: nil, fps: nil)
+    }
+}
+
+/// JSON codec strictly aligned to Windows SideSpan.Core HeartbeatServer contract.
 public enum HeartbeatCodec {
-    public static func encodeHeartbeat(seq: Int64, sessionId: String, wantStream: Bool) -> String {
-        let obj: [String: Any] = [
+    public static func encodeHeartbeat(seq: Int64, sessionId: String, wantStream: Bool, width: Int? = nil, height: Int? = nil, fps: Int? = nil) -> String {
+        var obj: [String: Any] = [
             "type": "hb",
             "seq": seq,
             "sessionId": sessionId,
             "wantStream": wantStream
         ]
+        if let w = width, let h = height {
+            obj["width"] = w
+            obj["height"] = h
+        }
+        if let f = fps {
+            obj["fps"] = f
+        }
         return encodeJSONLine(obj)
     }
 
@@ -46,6 +59,9 @@ public enum HeartbeatCodec {
             let httpsPort = (obj["httpsPort"] as? NSNumber)?.intValue ?? 48984
             let hostUuid = (obj["hostUuid"] as? String) ?? ""
             let state = (obj["state"] as? String) ?? ""
+            let activeWidth = (obj["activeWidth"] as? NSNumber)?.intValue
+            let activeHeight = (obj["activeHeight"] as? NSNumber)?.intValue
+            let activeFps = (obj["activeFps"] as? NSNumber)?.intValue
             return .ack(HeartbeatAck(
                 seq: seq,
                 vddActive: vddActive,
@@ -53,7 +69,10 @@ public enum HeartbeatCodec {
                 sunshinePort: sunshinePort,
                 httpsPort: httpsPort,
                 hostUuid: hostUuid,
-                state: state
+                state: state,
+                activeWidth: activeWidth,
+                activeHeight: activeHeight,
+                activeFps: activeFps
             ))
         case "vdd_lost":
             let reason = (obj["reason"] as? String) ?? "unknown"
@@ -86,6 +105,9 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
     private var destLen: socklen_t = 0
     private var sessionId = ""
     private var wantStream = true
+    private var requestedWidth: Int? = nil
+    private var requestedHeight: Int? = nil
+    private var requestedFps: Int? = nil
     private var seq: Int64 = 0
     private var running = false
     private var sendTimer: DispatchSourceTimer?
@@ -106,7 +128,7 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
         stop()
     }
 
-    public func start(host: String, port: UInt16 = 48995, sessionId: String, wantStream: Bool) -> Bool {
+    public func start(host: String, port: UInt16 = 48995, sessionId: String, wantStream: Bool, width: Int? = nil, height: Int? = nil, fps: Int? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if running { return true }
@@ -159,6 +181,9 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
         self.destLen = addrLen
         self.sessionId = sessionId
         self.wantStream = wantStream
+        self.requestedWidth = width
+        self.requestedHeight = height
+        self.requestedFps = fps
         self.seq = 0
         self.running = true
         self.sawAnyAck = false
@@ -166,7 +191,7 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
         self.startedAtNs = DispatchTime.now().uptimeNanoseconds
         self.lastAckAtNs = self.startedAtNs
 
-        sendRawLocked(HeartbeatCodec.encodeHeartbeat(seq: 0, sessionId: sessionId, wantStream: wantStream))
+        sendRawLocked(HeartbeatCodec.encodeHeartbeat(seq: 0, sessionId: sessionId, wantStream: wantStream, width: width, height: height, fps: fps))
 
         recvQueue.async { [weak self] in self?.receiveLoop() }
 
@@ -224,7 +249,7 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
         lock.lock()
         guard running, sock >= 0 else { lock.unlock(); return }
         seq += 1
-        sendRawLocked(HeartbeatCodec.encodeHeartbeat(seq: seq, sessionId: sessionId, wantStream: wantStream))
+        sendRawLocked(HeartbeatCodec.encodeHeartbeat(seq: seq, sessionId: sessionId, wantStream: wantStream, width: requestedWidth, height: requestedHeight, fps: requestedFps))
 
         let now = DispatchTime.now().uptimeNanoseconds
         let base = sawAnyAck ? lastAckAtNs : startedAtNs

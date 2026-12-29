@@ -10,6 +10,10 @@ public struct SessionConnectConfig: Sendable {
     public let appId: String
     public let mode: String
     public let codec: CodecPreset
+    public let width: Int
+    public let height: Int
+    public let fps: Int
+    public let bitrateKbps: Int
 
     public init(hostAddress: String,
                 localInterface: String,
@@ -19,7 +23,11 @@ public struct SessionConnectConfig: Sendable {
                 heartbeatPort: UInt16 = 48995,
                 appId: String = "1",
                 mode: String = "2560x1600x60",
-                codec: CodecPreset = .hevc444) {
+                codec: CodecPreset = .hevc444,
+                width: Int? = nil,
+                height: Int? = nil,
+                fps: Int? = nil,
+                bitrateKbps: Int = 50000) {
         self.hostAddress = hostAddress
         self.localInterface = localInterface
         self.expectedHostUuid = expectedHostUuid?.uppercased()
@@ -27,8 +35,21 @@ public struct SessionConnectConfig: Sendable {
         self.httpsPort = httpsPort
         self.heartbeatPort = heartbeatPort
         self.appId = appId
-        self.mode = mode
+        let parsed = Self.parseMode(mode)
+        self.width = width ?? parsed.width
+        self.height = height ?? parsed.height
+        self.fps = fps ?? parsed.fps
+        self.mode = "\(self.width)x\(self.height)x\(self.fps)"
         self.codec = codec
+        self.bitrateKbps = bitrateKbps
+    }
+
+    private static func parseMode(_ mode: String) -> (width: Int, height: Int, fps: Int) {
+        let parts = mode.lowercased().split(separator: "x").compactMap { Int($0) }
+        if parts.count == 3, parts[0] >= 640, parts[1] >= 480, parts[2] >= 24 {
+            return (parts[0], parts[1], parts[2])
+        }
+        return (2560, 1600, 60)
     }
 }
 
@@ -51,6 +72,7 @@ public final class SessionCoordinator: @unchecked Sendable {
     private var streamStarted = false
     private var currentState: ClientState = .idle
     public private(set) var lastServerInfo: ServerInfo?
+    public private(set) var lastNegotiatedConfig: SessionConnectConfig?
     public var autoReconnectEnabled: Bool = true
 
     public var onStateChanged: ((ClientState, String) -> Void)?
@@ -94,7 +116,11 @@ public final class SessionCoordinator: @unchecked Sendable {
             heartbeatPort: config.heartbeatPort,
             appId: config.appId,
             mode: config.mode,
-            codec: config.codec
+            codec: config.codec,
+            width: config.width,
+            height: config.height,
+            fps: config.fps,
+            bitrateKbps: config.bitrateKbps
         )
 
         lock.lock()
@@ -105,7 +131,15 @@ public final class SessionCoordinator: @unchecked Sendable {
 
         setState(.waitingForHostDisplay, reason: "awaiting_vdd_and_sunshine_ready")
         let sid = UUID().uuidString
-        let ok = heartbeat.start(host: normalizedHost, port: normConfig.heartbeatPort, sessionId: sid, wantStream: true)
+        let ok = heartbeat.start(
+            host: normalizedHost,
+            port: normConfig.heartbeatPort,
+            sessionId: sid,
+            wantStream: true,
+            width: normConfig.width,
+            height: normConfig.height,
+            fps: normConfig.fps
+        )
         if !ok {
             setState(.faulted, reason: "heartbeat_start_failed")
         }
@@ -202,6 +236,12 @@ public final class SessionCoordinator: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func recordLastNegotiatedConfig(_ cfg: SessionConnectConfig) {
+        lock.lock()
+        lastNegotiatedConfig = cfg
+        lock.unlock()
+    }
+
     private func faultAndStopHeartbeat(reason: String, clearDisplay: Bool = true) {
         lock.lock()
         activeConfig = nil
@@ -247,23 +287,45 @@ public final class SessionCoordinator: @unchecked Sendable {
                 ?? apps.first?.id
                 ?? cfg.appId
 
-            let launch = try await pairing.launchApp(
-                host: cfg.hostAddress,
+            let effW = ack.activeWidth ?? cfg.width
+            let effH = ack.activeHeight ?? cfg.height
+            let effFps = ack.activeFps ?? cfg.fps
+            let effCfg = SessionConnectConfig(
+                hostAddress: cfg.hostAddress,
+                localInterface: cfg.localInterface,
+                expectedHostUuid: cfg.expectedHostUuid,
+                httpPort: cfg.httpPort,
+                httpsPort: cfg.httpsPort,
+                heartbeatPort: cfg.heartbeatPort,
                 appId: resolvedAppId,
-                mode: cfg.mode,
+                mode: "\(effW)x\(effH)x\(effFps)",
+                codec: cfg.codec,
+                width: effW,
+                height: effH,
+                fps: effFps,
+                bitrateKbps: cfg.bitrateKbps
+            )
+            let fellBack = (effW != cfg.width || effH != cfg.height || effFps != cfg.fps)
+            recordLastNegotiatedConfig(effCfg)
+
+            let launch = try await pairing.launchApp(
+                host: effCfg.hostAddress,
+                appId: resolvedAppId,
+                mode: effCfg.mode,
                 httpsPort: ack.httpsPort,
                 serverCertPEM: record.serverCertPEM,
                 currentGame: info.currentGame,
-                codecWant444: cfg.codec.wants444
+                codecWant444: effCfg.codec.wants444
             )
 
             // Normalize any Windows Zone ID (e.g. %21) inside rtspSessionUrl to Mac local %<iface>
-            let normalizedRTSP = ScopeNormalizer.normalizeRTSPURL(launch.rtspSessionUrl, localInterface: cfg.localInterface)
-            let started = onStartStream(normalizedRTSP, launch, cfg)
+            let normalizedRTSP = ScopeNormalizer.normalizeRTSPURL(launch.rtspSessionUrl, localInterface: effCfg.localInterface)
+            let started = onStartStream(normalizedRTSP, launch, effCfg)
             finishLaunchAttempt(started: started)
 
             if started {
-                setState(.streaming, reason: "stream_started")
+                let reason = fellBack ? "stream_started_fallback:\(effW)x\(effH)@\(effFps)" : "stream_started"
+                setState(.streaming, reason: reason)
             } else {
                 faultAndStopHeartbeat(reason: "stream_start_failed")
             }

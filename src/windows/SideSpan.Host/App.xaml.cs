@@ -348,7 +348,7 @@ public partial class App : Application
             {
                 _mainWindow.ApplyPreviewData();
                 await _mainWindow.VerifySelfTestAsync();
-                Console.WriteLine($"PASS: WinUI 3 SideSpan.Host {_uiState!.AppVersionText} self-test OK (Mica, DWM titlebar, 3 tabs, themes, PairingDialog, TrayMenu).");
+                Console.WriteLine($"PASS: WinUI 3 SideSpan.Host {_uiState!.AppVersionText} self-test OK (Mica, DWM titlebar, 5 tabs, themes, UpdateChecker, rounded dialogs, TrayMenu).");
             }
             return 0;
         }

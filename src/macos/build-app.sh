@@ -86,6 +86,7 @@ swiftc $SW_OPT \
   -framework QuartzCore \
   -framework Security \
   -framework Network \
+  -framework IOKit \
   -framework Foundation \
   -framework CoreFoundation \
   -o "$APP_DIR/Contents/MacOS/SideSpan"
@@ -129,8 +130,6 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
   <string>${SIDESPAN_VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
-  <key>LSUIElement</key>
-  <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>

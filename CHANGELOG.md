@@ -2,6 +2,27 @@
 
 本文件记录 **SideSpan** 的主要版本演进（遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；纯文档更新不递增版本号也不单独重出安装包）。
 
+## v1.1.0（2026-12-30）
+
+集中闭环 `v1.0.0` 首发后收集的 6 项真机体验反馈，并升级为双端 **5 栏高度对称** 导航结构。
+
+### 新增与优化
+- **macOS 串流防自动熄屏**：新增 `SleepPreventionGuard`（系统原生 `IOKit` `PreventUserIdleDisplaySleep` + `ProcessInfo.beginActivity`），仅在副屏运行期间生效、断开/待机/合盖即幂等释放（实机 `pmset -g assertions` 取证 `1 → 0`）；在「通用」页提供开关（默认开启）。
+- **macOS 程序坞（Dock）常驻与标准主菜单**：移除 `Info.plist` 中的 `LSUIElement=true`，程序坞与 `⌘+Tab` 正常显示扁平 `#0078D4` 图标；保留顶部菜单栏图标、点击红叉驻留后台、点击 Dock 图标唤回主窗，并补齐标准应用/`编辑`（`⌘C/⌘V/⌘A`）/`窗口`（`⌘W/⌘M`）菜单；全屏副屏时依然自动隐藏程序坞与菜单栏。
+- **自定义分辨率 / 帧率 / 比特率 / 窗口模式（向后兼容协商）**：
+  - 心跳包新增可选字段 `width`/`height`/`fps`，`ack` 可选回传实际生效 `activeWidth`/`activeHeight`/`activeFps`（100% 兼容 `v1.0.0`）；
+  - Windows `DisplayManager` 支持模式变更与 **3 级 `SDC_VALIDATE` 安全回退**（目标 → 同分辨率 `60 Hz` → 安全默认 `2560×1600 @ 60 Hz`），实机验证不支持档位自动安全落回零黑屏；
+  - macOS「显示」页开放分辨率（含自动匹配本机屏幕与 `2560×1600` / `1920×1200` / `2880×1800` / `2560×1440` / `1920×1080`）、帧率（`60 / 90 / 120 FPS`）、比特率（`20–150 Mbps`）、编码格式与**无边框全屏 / 可缩放窗口模式**切换，新增 **`⌃⌥⇧F`** 实时热切换（窗口模式下点红叉安全断开并恢复主屏）。
+- **双端 5 栏对称导航与首页状态卡精简**：
+  - Windows：`连接` / `通用` / `维护与诊断` / `安装 Mac 端` / `关于`（卸载卡片移至「关于」页，使「维护与诊断」与 macOS 1:1 对称）；
+  - macOS：`连接` / `显示` / `通用` / `维护与诊断` / `关于`（严格保持 `window.appearance = nil`，零硬编码色/边框）；
+  - 首页顶部状态卡严格收束至 **3 行单行不换行**，完整 IPv4/IPv6 Link-Local/mDNS/VDD 详情统一收纳至「维护与诊断」并支持一键复制。
+- **双端手动「检查更新」**：双端「关于」页新增只读手动「检查更新」按钮（查询 GitHub Releases API、严格 SemVer 比对与 `https://github.com/aritob/SideSpan/releases/` URL 白名单校验、离线友好中文提示，绝不后台静默轮询）。
+- **自动化测试**：Windows `SideSpan.Core.Tests` **`63/63`** 全部通过；macOS `SideSpanCoreTests` 全绿（含心跳可选模式编解码、回退协商与 `UpdateChecker` 单元测试）。
+
+### 已知限制 / 待优化备注
+- macOS「自动匹配本机屏幕」当前按 `NSScreen.frame × backingScaleFactor` 计算，当系统开启缩放（如 2560×1600 Retina 使用 1440×900 缩放）时会请求 `2880×1800` 并由 Windows 安全回退至 `2560×1600@60Hz`；后续可改为直接读取 `CGDisplayCopyDisplayMode` 物理像素。
+
 ## v1.0.0（2026-12-29）
 
 SideSpan 首个正式开源版本（GNU GPL-3.0），通过一根千兆网线把旧 Intel MacBook 变成 Windows 的低延迟原生拓展屏。

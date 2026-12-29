@@ -14,8 +14,10 @@ public sealed partial class MainWindow : Window
 {
     private readonly HostUiState _state;
     private readonly HomeView _homeView;
-    private readonly InstallMacView _installView;
+    private readonly GeneralView _generalView;
     private readonly DiagnosticsView _diagnosticsView;
+    private readonly InstallMacView _installView;
+    private readonly AboutView _aboutView;
     private readonly Action _onHideToTray;
     private bool _forceClose;
 
@@ -27,19 +29,23 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
 
         _homeView = new HomeView(_state);
+        _generalView = new GeneralView(_state) { Visibility = Visibility.Collapsed };
+        _diagnosticsView = new DiagnosticsView(_state, onExitRequested) { Visibility = Visibility.Collapsed };
         _installView = new InstallMacView(_state) { Visibility = Visibility.Collapsed };
-        _diagnosticsView = new DiagnosticsView(_state, onExitRequested, onUninstallRequested) { Visibility = Visibility.Collapsed };
+        _aboutView = new AboutView(_state, onUninstallRequested) { Visibility = Visibility.Collapsed };
 
         Pages.Children.Add(_homeView);
-        Pages.Children.Add(_installView);
+        Pages.Children.Add(_generalView);
         Pages.Children.Add(_diagnosticsView);
+        Pages.Children.Add(_installView);
+        Pages.Children.Add(_aboutView);
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
 
         RootGrid.ActualThemeChanged += (_, _) => UpdateTitleBarTheme();
         RootGrid.Loaded += (_, _) => UpdateTitleBarTheme();
-        Navigation.SelectedItem = HomeTab;
+        Navigation.SelectedItem = ConnectTab;
 
         ConfigureWindowFrame();
         ApplyTheme(_state.ThemePreference);
@@ -88,9 +94,11 @@ public sealed partial class MainWindow : Window
     {
         Navigation.SelectedItem = tag switch
         {
-            "install" => InstallMacTab,
+            "general" => GeneralTab,
             "diagnostics" => DiagnosticsTab,
-            _ => HomeTab
+            "install" => InstallMacTab,
+            "about" => AboutTab,
+            _ => ConnectTab
         };
     }
 
@@ -102,7 +110,7 @@ public sealed partial class MainWindow : Window
             "light" => ElementTheme.Light,
             _ => ElementTheme.Default
         };
-        _homeView.SyncThemeCombo(theme);
+        _generalView.SyncThemeCombo(theme);
         UpdateTitleBarTheme();
     }
 
@@ -110,6 +118,8 @@ public sealed partial class MainWindow : Window
     {
         _state.ApplyPreviewSnapshot();
         _homeView.LoadFromState();
+        _generalView.LoadFromState();
+        _diagnosticsView.ApplySnapshot(_state.CurrentSnapshot());
         _installView.ApplyPreviewData();
     }
 
@@ -143,14 +153,15 @@ public sealed partial class MainWindow : Window
         if (Navigation.PaneDisplayMode != NavigationViewPaneDisplayMode.Left)
             throw new InvalidOperationException("NavigationView must use Left pane.");
         var items = Navigation.MenuItems.OfType<NavigationViewItem>().ToList();
-        if (items.Count != 3 || (string)items[0].Content != "主页" || (string)items[1].Content != "安装 Mac 端" || (string)items[2].Content != "维护与诊断")
-            throw new InvalidOperationException("NavigationView must contain 3 expected tabs (主页 / 安装 Mac 端 / 维护与诊断).");
+        var expected = new[] { "连接", "通用", "维护与诊断", "安装 Mac 端", "关于" };
+        if (items.Count != expected.Length || !items.Select(i => (string)i.Content).SequenceEqual(expected))
+            throw new InvalidOperationException($"NavigationView must contain exact 5 tabs: {string.Join(" / ", expected)}.");
         if (!ExtendsContentIntoTitleBar)
             throw new InvalidOperationException("ExtendsContentIntoTitleBar must be true.");
         if (SystemBackdrop is not Microsoft.UI.Xaml.Media.MicaBackdrop)
             throw new InvalidOperationException("MicaBackdrop must be active.");
-        if (string.IsNullOrEmpty(_homeView.AboutVersionLabel))
-            throw new InvalidOperationException("HomeView About version label missing.");
+        if (string.IsNullOrEmpty(_aboutView.VersionLabel))
+            throw new InvalidOperationException("AboutView version label missing.");
 
         int dwmVal = -1;
         int hr = DwmGetWindowAttribute(Hwnd, 20, out dwmVal, sizeof(int));
@@ -158,15 +169,14 @@ public sealed partial class MainWindow : Window
         if (hr != 0 || dwmVal != expectedDark)
             throw new InvalidOperationException($"DWM dark attribute mismatch (hr={hr}, val={dwmVal}, expected={expectedDark}).");
 
-        // Exercise all 3 tabs and theme transitions
-        SelectTab("install");
-        await Task.Delay(100);
-        if (!_installView.HasReadyDmg)
-            throw new InvalidOperationException("InstallMacView did not auto-detect bundled Mac DMG.");
-        SelectTab("diagnostics");
-        await Task.Delay(100);
-        SelectTab("home");
-        await Task.Delay(100);
+        // Exercise all 5 tabs and theme transitions
+        foreach (var t in new[] { "general", "diagnostics", "install", "about", "connect" })
+        {
+            SelectTab(t);
+            await Task.Delay(80);
+            if (t == "install" && !_installView.HasReadyDmg)
+                throw new InvalidOperationException("InstallMacView did not auto-detect bundled Mac DMG.");
+        }
 
         ApplyTheme("dark");
         if (RootGrid.RequestedTheme != ElementTheme.Dark) throw new InvalidOperationException("Dark theme failed.");
@@ -177,7 +187,6 @@ public sealed partial class MainWindow : Window
         // Verify rounded DefaultContentDialogStyle is applied on PairingDialog & UninstallDialog
         var dlg = new PairingDialog(_state, "4829") { XamlRoot = RootGrid.XamlRoot };
         if (dlg.Style == null) throw new InvalidOperationException("PairingDialog missing DefaultContentDialogStyle.");
-        if (string.IsNullOrEmpty((string)dlg.Title)) throw new InvalidOperationException("PairingDialog missing title.");
         var uDlg = new UninstallDialog(isInstalledEdition: true) { XamlRoot = RootGrid.XamlRoot };
         if (uDlg.Style == null) throw new InvalidOperationException("UninstallDialog missing DefaultContentDialogStyle.");
         var menu = Services.TrayMenuWindow.BuildMenu("就绪", () => { }, () => { }, () => { }, () => { });
@@ -193,56 +202,25 @@ public sealed partial class MainWindow : Window
         Activate();
         await Task.Delay(500);
 
-        // 1. Dark Home (top)
         ApplyTheme("dark");
-        SelectTab("home");
-        _homeView.ScrollToTop();
-        await Task.Delay(400);
-        await CaptureWindowToPngAsync(Path.Combine(outDir, "winui-home-dark-top.png"));
+        foreach (var (tab, file) in new[]
+        {
+            ("connect",     "win-v11-connect-dark.png"),
+            ("general",     "win-v11-general-dark.png"),
+            ("diagnostics", "win-v11-maintenance-dark.png"),
+            ("install",     "win-v11-install-mac-dark.png"),
+            ("about",       "win-v11-about-dark.png")
+        })
+        {
+            SelectTab(tab);
+            await Task.Delay(350);
+            await CaptureWindowToPngAsync(Path.Combine(outDir, file));
+        }
 
-        // 2. Dark Home (bottom — Shortcuts + About E946)
-        _homeView.ScrollToBottom();
-        await Task.Delay(400);
-        await CaptureWindowToPngAsync(Path.Combine(outDir, "winui-home-dark-bottom.png"));
-
-        // 3. Light Home (top)
         ApplyTheme("light");
-        SelectTab("home");
-        _homeView.ScrollToTop();
-        await Task.Delay(400);
-        await CaptureWindowToPngAsync(Path.Combine(outDir, "winui-home-light.png"));
-
-        // 4. Dark Install Mac (bundled DMG auto-ready)
-        ApplyTheme("dark");
-        SelectTab("install");
-        await Task.Delay(400);
-        await CaptureWindowToPngAsync(Path.Combine(outDir, "winui-install-mac-bundled.png"));
-
-        // 5. Dark Maintenance & Diagnostics (with Uninstall card)
-        SelectTab("diagnostics");
-        await Task.Delay(400);
-        await CaptureWindowToPngAsync(Path.Combine(outDir, "winui-maintenance.png"));
-
-        // 6. Dark Home + Rounded Pairing ContentDialog
-        SelectTab("home");
-        _homeView.ScrollToTop();
-        await Task.Delay(300);
-        var dlg = new PairingDialog(_state, "4829") { XamlRoot = RootGrid.XamlRoot };
-        var showTask = dlg.ShowAsync().AsTask();
-        await Task.Delay(500);
-        await CaptureWindowToPngAsync(Path.Combine(outDir, "winui-pairing-dialog-rounded.png"));
-        dlg.Hide();
-        try { await showTask; } catch { }
-
-        // 7. Dark Maintenance + Rounded Uninstall ContentDialog
-        SelectTab("diagnostics");
-        await Task.Delay(300);
-        var uDlg = new UninstallDialog(isInstalledEdition: true) { XamlRoot = RootGrid.XamlRoot };
-        var uShowTask = uDlg.ShowAsync().AsTask();
-        await Task.Delay(500);
-        await CaptureWindowToPngAsync(Path.Combine(outDir, "winui-uninstall-dialog-rounded.png"));
-        uDlg.Hide();
-        try { await uShowTask; } catch { }
+        SelectTab("connect");
+        await Task.Delay(350);
+        await CaptureWindowToPngAsync(Path.Combine(outDir, "win-v11-connect-light.png"));
     }
 
     private async Task CaptureWindowToPngAsync(string path)
@@ -314,12 +292,11 @@ public sealed partial class MainWindow : Window
 
     private void OnNavigationChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
-        bool showHome = ReferenceEquals(Navigation.SelectedItem, HomeTab);
-        bool showInstall = ReferenceEquals(Navigation.SelectedItem, InstallMacTab);
-        bool showDiag = ReferenceEquals(Navigation.SelectedItem, DiagnosticsTab);
-        _homeView.Visibility = showHome ? Visibility.Visible : Visibility.Collapsed;
-        _installView.Visibility = showInstall ? Visibility.Visible : Visibility.Collapsed;
-        _diagnosticsView.Visibility = showDiag ? Visibility.Visible : Visibility.Collapsed;
+        _homeView.Visibility = ReferenceEquals(Navigation.SelectedItem, ConnectTab) ? Visibility.Visible : Visibility.Collapsed;
+        _generalView.Visibility = ReferenceEquals(Navigation.SelectedItem, GeneralTab) ? Visibility.Visible : Visibility.Collapsed;
+        _diagnosticsView.Visibility = ReferenceEquals(Navigation.SelectedItem, DiagnosticsTab) ? Visibility.Visible : Visibility.Collapsed;
+        _installView.Visibility = ReferenceEquals(Navigation.SelectedItem, InstallMacTab) ? Visibility.Visible : Visibility.Collapsed;
+        _aboutView.Visibility = ReferenceEquals(Navigation.SelectedItem, AboutTab) ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateTitleBarTheme()

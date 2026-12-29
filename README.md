@@ -7,13 +7,13 @@
 ![macOS 13+ Intel](https://img.shields.io/badge/macOS-13%2B%20x86__64-0078D4)
 [![GPL-3.0 License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
-**v1.0.0 下载**：[Windows 安装包](https://github.com/aritob/SideSpan/releases/download/v1.0.0/SideSpan-Setup-1.0.0-x64.exe) · [Windows 便携包](https://github.com/aritob/SideSpan/releases/download/v1.0.0/SideSpan-Portable-1.0.0-win-x64.zip) · [macOS DMG](https://github.com/aritob/SideSpan/releases/download/v1.0.0/SideSpan-1.0.0-x86_64.dmg) · [SHA-256 校验清单](https://github.com/aritob/SideSpan/releases/download/v1.0.0/SHA256SUMS.txt) · [全部发布版本](https://github.com/aritob/SideSpan/releases)
+**v1.1.0 下载**（即将发布）：[Windows 安装包](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-Setup-1.1.0-x64.exe) · [Windows 便携包](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-Portable-1.1.0-win-x64.zip) · [macOS DMG](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SideSpan-1.1.0-x86_64.dmg) · [SHA-256 校验清单](https://github.com/aritob/SideSpan/releases/download/v1.1.0/SHA256SUMS.txt) · [全部发布版本](https://github.com/aritob/SideSpan/releases)
 
 ---
 
 ## 为什么选择 SideSpan？
 
-| 特性 | SideSpan `v1.0.0` | 手动折腾 Sunshine + Moonlight | Duet Display 等商业扩展屏 |
+| 特性 | SideSpan `v1.1.0` | 手动折腾 Sunshine + Moonlight | Duet Display 等商业扩展屏 |
 | --- | --- | --- | --- |
 | **文字锐度与延迟** | 默认 `HEVC 4:4:4 8-bit` + `DisplayImmediately` 零缓冲渲染，有线 RTT 约 **`1 ms`** | 需手动调参，配置易乱 | 视订阅档位与压缩策略而定 |
 | **免手动配 IP** | `IPv6 Link-Local (fe80::)` + 仅限直连有线网卡 mDNS 自动发现 | 需手动配静态 IP 或路由 | 依赖 Bonjour / USB 驱动或账号 |
@@ -28,21 +28,29 @@
 
 以下预览图使用脱敏示例数据。双端共用纯扁平经典系统蓝（`#0078D4`）双屏连接图标；Windows 端采用原生 **WinUI 3（Mica 材质 + 左侧导航）**，macOS 端采用**随系统版本自动演进的纯原生 SwiftUI / AppKit**（不硬编码外观，自动适配 macOS 13–26）。
 
-| Windows 主机端 — 主页（深色） | Windows 主机端 — 主页（浅色） |
+| Windows — 连接（深色） | Windows — 连接（浅色） |
 | --- | --- |
-| ![Windows 主页深色](./assets/screenshots/windows-host-dark.png) | ![Windows 主页浅色](./assets/screenshots/windows-host-light.png) |
+| ![Windows 连接深色](./assets/screenshots/windows-host-dark.png) | ![Windows 连接浅色](./assets/screenshots/windows-host-light.png) |
 
-| Windows 主页 — 快捷方式与关于 | Windows — 首次配对弹窗 |
+| Windows — 通用 | Windows — 维护与诊断 |
 | --- | --- |
-| ![Windows 主页底部](./assets/screenshots/windows-host-about.png) | ![Windows 配对弹窗](./assets/screenshots/windows-pairing-dialog.png) |
+| ![Windows 通用](./assets/screenshots/windows-general.png) | ![Windows 维护与诊断](./assets/screenshots/windows-maintenance.png) |
 
-| Windows — 内置 Mac 安装包一键直连发送 | macOS 接收端 — 纯原生状态与连接 |
+| Windows — 安装 Mac 端（内置 DMG） | Windows — 关于与检查更新 |
 | --- | --- |
-| ![Windows 安装 Mac 端](./assets/screenshots/windows-install-mac-dialog.png) | ![macOS 状态与连接](./assets/screenshots/mac-menubar-status.png) |
+| ![Windows 安装 Mac 端](./assets/screenshots/windows-install-mac-dialog.png) | ![Windows 关于](./assets/screenshots/windows-host-about.png) |
 
-| macOS — 按需弹出 4 位 PIN 配对 Sheet | macOS — 诊断与关于 |
+| macOS — 连接 | macOS — 显示（分辨率 / FPS / 码率 / 窗口模式） |
 | --- | --- |
-| ![macOS 配对 Sheet](./assets/screenshots/mac-native-pairing-sheet.png) | ![macOS 诊断与关于](./assets/screenshots/mac-native-diagnostics.png) |
+| ![macOS 连接](./assets/screenshots/mac-menubar-status.png) | ![macOS 显示](./assets/screenshots/mac-display-settings.png) |
+
+| macOS — 通用（防熄屏 / 程序坞驻留） | macOS — 维护与诊断 |
+| --- | --- |
+| ![macOS 通用](./assets/screenshots/mac-general.png) | ![macOS 维护与诊断](./assets/screenshots/mac-native-diagnostics.png) |
+
+| macOS — 关于与检查更新 | macOS — 按需 4 位 PIN 配对 Sheet |
+| --- | --- |
+| ![macOS 关于](./assets/screenshots/mac-about.png) | ![macOS 配对 Sheet](./assets/screenshots/mac-native-pairing-sheet.png) |
 
 > 注：15–30 秒核心操作演示 GIF 计划作为 `v1.0.0` 之后的文档增强项补充。
 
@@ -50,25 +58,26 @@
 
 ## 极简 3 步上手
 
-从 [GitHub Releases](https://github.com/aritob/SideSpan/releases) 下载最新版 `SideSpan-Setup-1.0.0-x64.exe`（已内置匹配的 macOS DMG，通常只需下载这一个文件；便携使用可选 `SideSpan-Portable-1.0.0-win-x64.zip`）。
+从 [GitHub Releases](https://github.com/aritob/SideSpan/releases) 下载最新版 `SideSpan-Setup-1.1.0-x64.exe`（已内置匹配的 macOS DMG，通常只需下载这一个文件；便携使用可选 `SideSpan-Portable-1.1.0-win-x64.zip`）。
 
 ### 第 1 步：在 Windows 安装并启动
 1. 用一根千兆网线直连 Windows 与 Mac（MacBook 可配 USB-C/雷电千兆有线网卡；**无需手动配置 IP 或网关**，自动走 `IPv6 Link-Local` + mDNS 发现）。
-2. 运行 `SideSpan-Setup-1.0.0-x64.exe`（默认装至 `C:\Program Files\SideSpan`，根目录精简为 `SideSpan.exe` + `runtime\` + 许可证文件）。安装器会自动配置受限入站防火墙规则（`SideSpan-Host-TCP` / `SideSpan-Host-UDP`），并检测是否已安装开源虚拟显示器驱动 **Virtual Display Driver（`MttVDD`，MIT 协议）**；若未安装，请从官方页面获取：<https://github.com/VirtualDrivers/Virtual-Display-Driver>。
-3. 启动 **SideSpan**（主窗口 + 系统托盘常驻，可在主页一键创建桌面/开始菜单快捷方式）。
+2. 运行 `SideSpan-Setup-1.1.0-x64.exe`（默认装至 `C:\Program Files\SideSpan`，根目录精简为 `SideSpan.exe` + `runtime\` + 许可证文件）。安装器会自动配置受限入站防火墙规则（`SideSpan-Host-TCP` / `SideSpan-Host-UDP`），并检测是否已安装开源虚拟显示器驱动 **Virtual Display Driver（`MttVDD`，MIT 协议）**；若未安装，请从官方页面获取：<https://github.com/VirtualDrivers/Virtual-Display-Driver>。
+3. 启动 **SideSpan**（主窗口 + 系统托盘常驻，可在「通用」一键创建桌面/开始菜单快捷方式，在「关于」手动检查更新或安全卸载）。
 
 ### 第 2 步：在 macOS 安装接收端
-1. 打开 Windows 端左侧 **「安装 Mac 端」**（已自动内置 `3.09 MB` 的 `SideSpan-1.0.0-x86_64.dmg`，免手动找包），点击 **「开启直连下载」**（也可从 GitHub Releases 单独下载 DMG）。
+1. 打开 Windows 端左侧 **「安装 Mac 端」**（已自动内置 `3.17 MB` 的 `SideSpan-1.1.0-x86_64.dmg`，免手动找包），点击 **「开启直连下载」**（也可从 GitHub Releases 单独下载 DMG）。
 2. 在 Mac 的 Safari 中打开页面显示的短地址下载 DMG，打开后将 `SideSpan.app` 拖入 **Applications**（非管理员账户可拖入 `~/Applications`）。
-3. **macOS 首次打开放行**（本开源首发版采用本地 ad-hoc 签名）：如双击提示“无法验证开发者”，在 Finder 中 **右键点击 `SideSpan.app` → 打开 → 打开** 放行一次，并允许「本地网络」权限。
+3. **macOS 首次打开放行**（本开源首发版采用本地 ad-hoc 签名）：如双击提示“无法验证开发者”，在 Finder 中 **右键点击 `SideSpan.app` → 打开 → 打开** 放行一次，并允许「本地网络」权限。启动后程序坞（Dock）与顶部菜单栏均会常驻图标，关闭主窗后点 Dock 图标即可唤回。
 
 ### 第 3 步：首次 4 位 PIN 配对，之后永久免 PIN
 1. 在 Mac 端 SideSpan 窗口点击已发现的 Windows 主机旁的 **「连接」**（带 `有线 enX` 标识），Mac 会弹出 4 位配对码。
 2. 在 Windows 端点击 **「配对 Mac」**，输入该 4 位 PIN 确认即可。
 3. 首次配对完成后，后续所有重连完全**免输 PIN**！
 
-### 全屏快捷键（macOS）
+### 全屏 / 窗口快捷键（macOS）
 - `⌃⌥⇧Q`（`Ctrl + Opt + Shift + Q`）：断开扩展副屏并返回状态窗口
+- `⌃⌥⇧F`（`Ctrl + Opt + Shift + F`）：实时热切换**无边框全屏 ↔ 可缩放窗口模式**（无需断流重连）
 - `⌃⌥⇧R`（`Ctrl + Opt + Shift + R`）：刷新解码管线并强制请求关键帧（IDR）
 - `⌃⌥⇧S`（`Ctrl + Opt + Shift + S`）：开关实时性能统计浮层（FPS / 编码 / RTT / 入队耗时）
 
@@ -145,7 +154,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/scripts/build-mac-rele
 
 - Apple Silicon（`arm64`）与 Universal2 通用 macOS 构建
 - macOS Developer ID 签名与公证
-- 可自定义虚拟屏分辨率与刷新率预设（`1080p` / `1440p` / `2560×1600` / `120Hz`）
 - 15–30 秒核心操作演示 GIF 与多语言安装向导
 
 ## 开源协议与第三方致谢

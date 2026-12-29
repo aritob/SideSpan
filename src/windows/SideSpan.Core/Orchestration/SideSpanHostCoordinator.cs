@@ -62,6 +62,12 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private bool _vddActive;
     private bool _streamReady;
     private bool _disposed;
+    private uint _requestedWidth;
+    private uint _requestedHeight;
+    private uint _requestedFps;
+    private int? _activeWidth;
+    private int? _activeHeight;
+    private int? _activeFps;
 
     public SideSpanHostCoordinator(
         IDisplayManager displayManager,
@@ -77,6 +83,9 @@ public sealed class SideSpanHostCoordinator : IDisposable
         _logger = logger;
         _cachedMonitorPath = options.CachedVddMonitorPath;
         _cachedOutputGuid = options.CachedVddSunshineOutputName;
+        _requestedWidth = options.Width;
+        _requestedHeight = options.Height;
+        _requestedFps = options.RefreshHz;
 
         _heartbeat.HeartbeatReceived += OnHeartbeatReceivedAsync;
         _heartbeat.ByeReceived += OnByeReceivedAsync;
@@ -145,6 +154,14 @@ public sealed class SideSpanHostCoordinator : IDisposable
         if (!evt.Packet.WantStream)
             return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: IsVddActive, streamReady: IsStreamReady));
 
+        if (evt.Packet.Width.HasValue && evt.Packet.Height.HasValue)
+        {
+            Volatile.Write(ref _requestedWidth, (uint)evt.Packet.Width.Value);
+            Volatile.Write(ref _requestedHeight, (uint)evt.Packet.Height.Value);
+        }
+        if (evt.Packet.Fps.HasValue)
+            Volatile.Write(ref _requestedFps, (uint)evt.Packet.Fps.Value);
+
         if (IsVddActive && IsStreamReady && _streamHost.IsRunning && !_streamHost.StartedWithoutVdd)
             return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: true, streamReady: true));
 
@@ -171,13 +188,16 @@ public sealed class SideSpanHostCoordinator : IDisposable
             Volatile.Write(ref _vddActive, false);
             Volatile.Write(ref _streamReady, false);
 
+            uint reqW = Volatile.Read(ref _requestedWidth);
+            uint reqH = Volatile.Read(ref _requestedHeight);
+            uint reqFps = Volatile.Read(ref _requestedFps);
             var enableOpts = new DisplayEnableOptions(
                 TargetMonitorDevicePath: _options.TargetMonitorDevicePath,
                 MatchSubstring: _options.MatchSubstring,
                 Side: _options.Side,
-                Width: _options.Width,
-                Height: _options.Height,
-                RefreshHz: _options.RefreshHz);
+                Width: reqW > 0 ? reqW : _options.Width,
+                Height: reqH > 0 ? reqH : _options.Height,
+                RefreshHz: reqFps > 0 ? reqFps : _options.RefreshHz);
 
             var enableRes = _displayManager.EnsureVirtualDisplayActive(enableOpts);
             if (!enableRes.Success || enableRes.TargetEntry == null)
@@ -188,6 +208,9 @@ public sealed class SideSpanHostCoordinator : IDisposable
             }
 
             _activeTargetPath = enableRes.TargetEntry.MonitorDevicePath;
+            _activeWidth = (int)enableRes.TargetEntry.Width;
+            _activeHeight = (int)enableRes.TargetEntry.Height;
+            _activeFps = enableRes.TargetEntry.RefreshHz > 0 ? (int)Math.Round(enableRes.TargetEntry.RefreshHz) : (int)enableOpts.RefreshHz;
             Volatile.Write(ref _vddActive, true);
 
             // Persist semantic crash recovery marker (ZERO raw AdapterLuid bytes!)
@@ -401,6 +424,9 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
         Volatile.Write(ref _vddActive, false);
         _activeTargetPath = null;
+        _activeWidth = null;
+        _activeHeight = null;
+        _activeFps = null;
         SetState(HostState.WaitingForMac, $"recovered:{reason}");
     }
 
@@ -411,7 +437,10 @@ public sealed class SideSpanHostCoordinator : IDisposable
         SunshinePort: _streamHost.BasePort,
         HttpsPort: _streamHost.HttpsPort,
         HostUuid: _options.HostUuid,
-        State: _state.ToString().ToLowerInvariant());
+        State: _state.ToString().ToLowerInvariant(),
+        ActiveWidth: vddActive ? _activeWidth : null,
+        ActiveHeight: vddActive ? _activeHeight : null,
+        ActiveFps: vddActive ? _activeFps : null);
 
     private void SetState(HostState next, string reason)
     {

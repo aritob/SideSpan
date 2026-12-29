@@ -35,6 +35,7 @@ private func waitUntil(_ timeoutMs: Int = 2000, _ predicate: () -> Bool) -> Bool
 private final class MockPairingClient: PairingClientProtocol {
     var launchCalls = 0
     var lastLaunchedAppId: String?
+    var lastLaunchedMode: String?
     var returnedRTSP = "rtspenc://[fe80::93da:d860:8c52:19ba%21]:48010"
     var serverInfoUuid = "SUNSHINE-INTERNAL-UUID"
     var appList: [AppEntry] = [AppEntry(id: "42", title: "Other"), AppEntry(id: "881448767", title: "Desktop")]
@@ -63,6 +64,7 @@ private final class MockPairingClient: PairingClientProtocol {
                    currentGame: Int, codecWant444: Bool) async throws -> LaunchResult {
         launchCalls += 1
         lastLaunchedAppId = appId
+        lastLaunchedMode = mode
         return LaunchResult(rtspSessionUrl: returnedRTSP, riKey: Data(repeating: 1, count: 16), riKeyId: 1, riKeyIv: Data(repeating: 0, count: 16))
     }
 
@@ -83,9 +85,15 @@ private final class MockHeartbeatTransport: HeartbeatTransportProtocol {
     var sentSleep = 0
     var stopped = 0
     var startedHost: String?
+    var startedWidth: Int?
+    var startedHeight: Int?
+    var startedFps: Int?
 
-    func start(host: String, port: UInt16, sessionId: String, wantStream: Bool) -> Bool {
+    func start(host: String, port: UInt16, sessionId: String, wantStream: Bool, width: Int?, height: Int?, fps: Int?) -> Bool {
         startedHost = host
+        startedWidth = width
+        startedHeight = height
+        startedFps = fps
         return true
     }
 
@@ -395,10 +403,49 @@ do {
 
 // 7. VersionAndNetworkSmokeTests
 print("[7] VersionAndNetworkSmokeTests")
-expect(SideSpanVersion.current() == "1.0.0", "reads single-source-of-truth VERSION=1.0.0", "got \(SideSpanVersion.current())")
+expect(SideSpanVersion.current() == "1.1.0", "reads single-source-of-truth VERSION=1.1.0", "got \(SideSpanVersion.current())")
 let browser = NWBrowser(for: .bonjour(type: "_sidespan._udp", domain: "local."), using: NWParameters())
 browser.cancel()
 expect(true, "Network.NWBrowser available on macOS 13 CLT")
+
+// 8. UpdateCheckerAndNegotiationTests
+print("[8] UpdateCheckerAndNegotiationTests")
+let hb11 = HeartbeatCodec.encodeHeartbeat(seq: 3, sessionId: "s1", wantStream: true, width: 1920, height: 1200, fps: 90)
+expect(hb11.contains("\"width\":1920") && hb11.contains("\"height\":1200") && hb11.contains("\"fps\":90"), "encodeHeartbeat includes optional mode")
+let hbLegacy = HeartbeatCodec.encodeHeartbeat(seq: 4, sessionId: "s1", wantStream: true)
+expect(!hbLegacy.contains("\"width\""), "encodeHeartbeat omits width/height/fps when nil")
+
+if case .ack(let ack11)? = HeartbeatCodec.decodeServerMessage("{\"type\":\"ack\",\"seq\":5,\"vddActive\":true,\"streamReady\":true,\"sunshinePort\":48989,\"httpsPort\":48984,\"hostUuid\":\"U\",\"state\":\"streaming\",\"activeWidth\":1920,\"activeHeight\":1200,\"activeFps\":60}") {
+    expect(ack11.activeWidth == 1920 && ack11.activeHeight == 1200 && ack11.activeFps == 60, "decode ack parses activeWidth/Height/Fps")
+} else {
+    expect(false, "decode ack parses activeWidth/Height/Fps")
+}
+
+do {
+    let pairing = MockPairingClient()
+    let hb = MockHeartbeatTransport()
+    let display = MockVideoDisplay()
+    var startedMode: String?
+    let coord = SessionCoordinator(pairing: pairing, heartbeat: hb, display: display, onStartStream: { _, _, cfg in
+        startedMode = cfg.mode
+        return true
+    }, onStopStream: {})
+    coord.connect(config: SessionConnectConfig(hostAddress: "192.168.88.1", localInterface: "en7", expectedHostUuid: "HOST-UUID-1", mode: "2880x1800x120", width: 2880, height: 1800, fps: 120, bitrateKbps: 80000))
+    expect(hb.startedWidth == 2880 && hb.startedHeight == 1800 && hb.startedFps == 120, "coordinator forwards requested mode to heartbeat")
+    hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming", activeWidth: 2560, activeHeight: 1600, activeFps: 60)))
+    expect(waitUntil(1000) { coord.state == .streaming }, "coordinator completes fallback launch")
+    expect(pairing.lastLaunchedMode == "2560x1600x60" && startedMode == "2560x1600x60", "coordinator adopts negotiated active mode from ack")
+}
+
+expect(UpdateChecker.compareVersions("v1.0.0", "v1.1.0") < 0, "SemVer v1.0.0 < v1.1.0")
+expect(UpdateChecker.compareVersions("1.1.0", "v1.1.0") == 0, "SemVer 1.1.0 == v1.1.0")
+expect(UpdateChecker.compareVersions("v1.1.0-beta.1", "v1.1.0") < 0, "SemVer prerelease < release")
+expect(UpdateChecker.isAllowedReleaseUrl("https://github.com/aritob/SideSpan/releases/tag/v1.1.0"), "allows official GitHub release URL")
+expect(!UpdateChecker.isAllowedReleaseUrl("https://evil.example/github.com/aritob/SideSpan/releases/tag/v1.1.0"), "blocks spoofed release URL")
+let newerData = "{\"tag_name\":\"v1.2.0\",\"html_url\":\"https://github.com/aritob/SideSpan/releases/tag/v1.2.0\",\"body\":\"notes\"}".data(using: .utf8)!
+expect(UpdateChecker.parseLatestReleaseJSON(currentVersion: "1.1.0", data: newerData).status == .updateAvailable, "detects newer release")
+let evilData = "{\"tag_name\":\"v9.9.9\",\"html_url\":\"https://evil.example/releases/v9.9.9\",\"body\":\"bad\"}".data(using: .utf8)!
+expect(UpdateChecker.parseLatestReleaseJSON(currentVersion: "1.1.0", data: evilData).status == .offlineOrFailed, "rejects non-whitelist URL")
 
 print("=== SUMMARY: passed=\(passedCount) failed=\(failedCount) ===")
 exit(failedCount == 0 ? 0 : 1)

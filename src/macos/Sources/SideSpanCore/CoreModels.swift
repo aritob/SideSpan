@@ -25,7 +25,88 @@ public enum SideSpanVersion {
                 if !trimmed.isEmpty { return trimmed }
             }
         }
-        return "1.0.0"
+        return "1.1.0"
+    }
+}
+
+public enum ResolutionPreset: String, CaseIterable, Codable, Sendable {
+    case auto = "auto"
+    case r2560x1600 = "2560x1600"
+    case r1920x1200 = "1920x1200"
+    case r2880x1800 = "2880x1800"
+    case r2560x1440 = "2560x1440"
+    case r1920x1080 = "1920x1080"
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动匹配本机屏幕（推荐）"
+        case .r2560x1600: return "2560×1600（16:10）"
+        case .r1920x1200: return "1920×1200（16:10）"
+        case .r2880x1800: return "2880×1800（16:10）"
+        case .r2560x1440: return "2560×1440（16:9）"
+        case .r1920x1080: return "1920×1080（16:9）"
+        }
+    }
+
+    public func resolveSize(screenPixels: (width: Int, height: Int)? = nil) -> (width: Int, height: Int) {
+        switch self {
+        case .auto:
+            if let px = screenPixels, px.width >= 1280, px.height >= 720 {
+                let evenW = px.width - (px.width % 2)
+                let evenH = px.height - (px.height % 2)
+                return (evenW, evenH)
+            }
+            return (2560, 1600)
+        case .r2560x1600: return (2560, 1600)
+        case .r1920x1200: return (1920, 1200)
+        case .r2880x1800: return (2880, 1800)
+        case .r2560x1440: return (2560, 1440)
+        case .r1920x1080: return (1920, 1080)
+        }
+    }
+}
+
+public enum FrameRatePreset: Int, CaseIterable, Codable, Sendable {
+    case fps60 = 60
+    case fps90 = 90
+    case fps120 = 120
+
+    public var displayName: String {
+        switch self {
+        case .fps60: return "60 FPS（推荐）"
+        case .fps90: return "90 FPS"
+        case .fps120: return "120 FPS"
+        }
+    }
+}
+
+public enum BitratePreset: Int, CaseIterable, Codable, Sendable {
+    case mbps20 = 20000
+    case mbps30 = 30000
+    case mbps50 = 50000
+    case mbps80 = 80000
+    case mbps100 = 100000
+    case mbps150 = 150000
+
+    public var mbps: Int { rawValue / 1000 }
+
+    public var displayName: String {
+        switch self {
+        case .mbps50: return "50 Mbps（推荐）"
+        default: return "\(mbps) Mbps"
+        }
+    }
+}
+
+public enum DisplayModePreset: String, CaseIterable, Codable, Sendable {
+    case borderlessFullscreen = "fullscreen"
+    case windowed = "windowed"
+
+    public var displayName: String {
+        switch self {
+        case .borderlessFullscreen: return "无边框全屏（推荐）"
+        case .windowed: return "窗口模式"
+        }
     }
 }
 
@@ -115,6 +196,9 @@ public struct HeartbeatAck: Equatable, Sendable {
     public let httpsPort: Int
     public let hostUuid: String
     public let state: String
+    public let activeWidth: Int?
+    public let activeHeight: Int?
+    public let activeFps: Int?
 
     public init(seq: Int64,
                 vddActive: Bool,
@@ -122,7 +206,10 @@ public struct HeartbeatAck: Equatable, Sendable {
                 sunshinePort: Int,
                 httpsPort: Int,
                 hostUuid: String,
-                state: String) {
+                state: String,
+                activeWidth: Int? = nil,
+                activeHeight: Int? = nil,
+                activeFps: Int? = nil) {
         self.seq = seq
         self.vddActive = vddActive
         self.streamReady = streamReady
@@ -130,6 +217,9 @@ public struct HeartbeatAck: Equatable, Sendable {
         self.httpsPort = httpsPort
         self.hostUuid = hostUuid
         self.state = state
+        self.activeWidth = activeWidth
+        self.activeHeight = activeHeight
+        self.activeFps = activeFps
     }
 }
 

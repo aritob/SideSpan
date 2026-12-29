@@ -1,8 +1,8 @@
 using System.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using SideSpan.Host.Services;
 using SideSpan.Host.ViewModels;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage.Pickers;
 
 namespace SideSpan.Host.Views;
@@ -11,21 +11,38 @@ public sealed partial class DiagnosticsView : UserControl
 {
     private readonly HostUiState _state;
     private readonly Func<Task> _onExitRequested;
-    private readonly Func<bool, Task> _onUninstallRequested;
     private nint _ownerHwnd;
 
-    public DiagnosticsView(HostUiState state, Func<Task> onExitRequested, Func<bool, Task> onUninstallRequested)
+    public DiagnosticsView(HostUiState state, Func<Task> onExitRequested)
     {
         _state = state;
         _onExitRequested = onExitRequested;
-        _onUninstallRequested = onUninstallRequested;
         InitializeComponent();
-        UninstallDescText.Text = AppLayout.IsInstalledEdition
-            ? "安全恢复主屏、清理开机自启与快捷方式，并启动卸载向导移除本程序。"
-            : "安全恢复主屏、清理开机自启与快捷方式（便携版清理后可直接删除目录）。";
+        ApplySnapshot(_state.CurrentSnapshot());
+        _state.SnapshotChanged += snap => DispatcherQueue.TryEnqueue(() => ApplySnapshot(snap));
     }
 
     public void SetOwnerWindowHandle(nint hwnd) => _ownerHwnd = hwnd;
+
+    public void ApplySnapshot(HostStatusSnapshot snap)
+    {
+        EnvironmentDetailsText.Text = snap.EnvironmentDetails;
+    }
+
+    private void OnCopyDetailsClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var pkg = new DataPackage();
+            pkg.SetText(EnvironmentDetailsText.Text);
+            Clipboard.SetContent(pkg);
+            ShowFeedback("已复制运行环境详情到剪贴板。", InfoBarSeverity.Success);
+        }
+        catch (Exception ex)
+        {
+            ShowFeedback($"复制失败：{ex.Message}", InfoBarSeverity.Error);
+        }
+    }
 
     private async void OnExportLogsClick(object sender, RoutedEventArgs e)
     {
@@ -66,22 +83,6 @@ public sealed partial class DiagnosticsView : UserControl
         {
             ShowFeedback($"打开目录失败：{ex.Message}", InfoBarSeverity.Error);
         }
-    }
-
-    private async void OnUninstallClick(object sender, RoutedEventArgs e)
-    {
-        var dialog = new UninstallDialog(AppLayout.IsInstalledEdition) { XamlRoot = XamlRoot };
-        var result = await dialog.ShowAsync();
-        if (result != ContentDialogResult.Primary)
-            return;
-
-        if (_state.IsIsolated)
-        {
-            ShowFeedback("隔离预览模式：不执行真实卸载操作。", InfoBarSeverity.Informational);
-            return;
-        }
-
-        await _onUninstallRequested(dialog.ShouldRemoveDataDirectory);
     }
 
     private async void OnExitClick(object sender, RoutedEventArgs e)

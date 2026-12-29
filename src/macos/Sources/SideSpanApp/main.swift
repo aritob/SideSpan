@@ -45,9 +45,12 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             previewCaptureDir = args[idx + 1]
         }
 
+        buildMainMenu()
+
         menuBar = MenuBarController()
         statusWindow = StatusAndPairingWindowController()
         displayWindow = DisplayWindowController(displayEngine: displayEngine)
+        displayWindow.preventSleepEnabled = prefs.preferences.preventSleepWhileStreaming
 
         coordinator = SessionCoordinator(
             pairing: pairing,
@@ -63,10 +66,10 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         coordinator.autoReconnectEnabled = prefs.preferences.autoConnect
-        statusWindow.updatePreferences(codec: prefs.preferences.codecPreset, autoConnect: prefs.preferences.autoConnect)
+        statusWindow.updatePreferences(prefs: prefs.preferences)
 
         wireCallbacks()
-        updateUIState(.idle, detail: "等待发现 Windows 主机（_sidespan._udp.local.）")
+        updateUIState(.idle, detail: "有线网口自动发现中")
 
         if selfTestMode || previewCaptureDir != nil {
             runIsolatedSelfTestAndPreview()
@@ -77,12 +80,24 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
             self?.coordinator.handleSystemWillSleep()
-            self?.displayWindow.hideFullscreen()
+            self?.displayWindow.hideDisplay()
         }
 
         discovery.startContinuousBrowse()
         statusWindow.showWindow(nil)
+        statusWindow.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if coordinator?.state == .streaming {
+            displayWindow?.window?.makeKeyAndOrderFront(nil)
+        } else {
+            statusWindow?.showWindow(nil)
+            statusWindow?.window?.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -90,14 +105,79 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         if let o = sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         discovery.stopContinuousBrowse()
         coordinator?.disconnect()
-        displayWindow?.hideFullscreen()
+        displayWindow?.hideDisplay()
+    }
+
+    private func buildMainMenu() {
+        let mainMenu = NSMenu()
+
+        // SideSpan App Menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "关于 SideSpan", action: #selector(openAboutTab), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "隐藏 SideSpan", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        let hideOthers = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthers)
+        appMenu.addItem(NSMenuItem(title: "显示全部", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "退出 SideSpan", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // Edit Menu (enables Cmd+C/V/A/Z in manual IP text field)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(NSMenuItem(title: "撤销", action: Selector(("undo:")), keyEquivalent: "z"))
+        editMenu.addItem(NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z"))
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(NSMenuItem(title: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editMenu.addItem(NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // Window Menu
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(NSMenuItem(title: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowMenu.addItem(NSMenuItem(title: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
+    }
+
+    @objc private func openAboutTab() {
+        statusWindow?.model.selectedTab = .about
+        statusWindow?.showWindow(nil)
+        statusWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func profileSummary() -> String {
+        let p = prefs.preferences
+        let sz = currentTargetResolution()
+        return "\(sz.width)×\(sz.height) · \(p.frameRatePreset.rawValue) FPS · \(p.bitratePreset.mbps) Mbps"
+    }
+
+    private func currentTargetResolution() -> (width: Int, height: Int) {
+        let mainScreen = NSScreen.main ?? NSScreen.screens.first
+        let scale = mainScreen?.backingScaleFactor ?? 2.0
+        let px: (width: Int, height: Int)? = mainScreen.map { s in
+            (width: Int((s.frame.width * scale).rounded()), height: Int((s.frame.height * scale).rounded()))
+        }
+        return prefs.preferences.resolutionPreset.resolveSize(screenPixels: px)
     }
 
     private func wireCallbacks() {
         menuBar.onConnectRequested = { [weak self] in self?.connectBestHost() }
         menuBar.onDisconnectRequested = { [weak self] in
             self?.coordinator.disconnect()
-            self?.displayWindow.hideFullscreen()
+            self?.displayWindow.hideDisplay()
         }
         menuBar.onOpenStatusWindow = { [weak self] in
             self?.statusWindow.showWindow(nil)
@@ -105,15 +185,22 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
         }
         menuBar.onToggleAutoConnect = { [weak self] enabled in self?.setAutoConnect(enabled) }
+        menuBar.onSelectDisplayMode = { [weak self] mode in self?.setDisplayMode(mode) }
         menuBar.onSelectCodec = { [weak self] preset in self?.setCodecPreset(preset) }
         menuBar.onQuitRequested = { NSApp.terminate(nil) }
 
         displayWindow.onDisconnectRequested = { [weak self] in
             self?.coordinator.disconnect()
-            self?.displayWindow.hideFullscreen()
+            self?.displayWindow.hideDisplay()
         }
         displayWindow.onRecoverRequested = { [weak self] in
             self?.displayEngine.recoverPipeline(reason: "hotkey-ctrl-opt-shift-r", removeImage: true)
+        }
+        displayWindow.onDisplayModeToggled = { [weak self] mode in
+            guard let self = self else { return }
+            self.prefs.update { $0.displayModePreset = mode }
+            self.statusWindow.updatePreferences(prefs: self.prefs.preferences)
+            self.refreshMenuBar()
         }
 
         displayEngine.onStatsUpdated = { [weak self] stats in
@@ -128,13 +215,31 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         statusWindow.onConnectBest = { [weak self] in self?.connectBestHost() }
         statusWindow.onDisconnect = { [weak self] in
             self?.coordinator.disconnect()
-            self?.displayWindow.hideFullscreen()
+            self?.displayWindow.hideDisplay()
         }
         statusWindow.onCancelPairing = { [weak self] in
             self?.pairingActive = false
-            self?.updateUIState(.idle, detail: "已取消本次配对请求。")
+            self?.updateUIState(.idle, detail: "已取消本次配对请求")
+        }
+        statusWindow.onChangeResolution = { [weak self] preset in
+            self?.prefs.update { $0.resolutionPreset = preset }
+            self?.refreshMenuBar()
+        }
+        statusWindow.onChangeFrameRate = { [weak self] preset in
+            self?.prefs.update { $0.frameRatePreset = preset }
+            self?.refreshMenuBar()
+        }
+        statusWindow.onChangeBitrate = { [weak self] preset in
+            self?.prefs.update { $0.bitratePreset = preset }
+            self?.refreshMenuBar()
         }
         statusWindow.onChangeCodec = { [weak self] preset in self?.setCodecPreset(preset) }
+        statusWindow.onChangeDisplayMode = { [weak self] mode in self?.setDisplayMode(mode) }
+        statusWindow.onTogglePreventSleep = { [weak self] enabled in
+            guard let self = self else { return }
+            self.prefs.update { $0.preventSleepWhileStreaming = enabled }
+            self.displayWindow.setPreventSleepEnabled(enabled)
+        }
         statusWindow.onToggleAutoConnect = { [weak self] enabled in self?.setAutoConnect(enabled) }
         statusWindow.onConnectManual = { [weak self] addr in
             guard let self = self else { return }
@@ -148,23 +253,36 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             )
             self.connectOrPair(host: manual)
         }
+        statusWindow.onCopyDiagnostics = { [weak self] in self?.copyDiagnosticsToClipboard() }
         statusWindow.onExportLogs = { [weak self] in self?.exportLogsDialog() }
         statusWindow.onResetPairing = { [weak self] in
             try? self?.pairing.resetPairing()
             self?.statusWindow.clearPairingPin()
-            self?.updateUIState(.idle, detail: "已清除本地配对凭据，下次连接需重新输入 4 位 PIN。")
+            self?.updateUIState(.idle, detail: "已清除本地配对凭据")
         }
+        statusWindow.onCheckUpdate = { [weak self] in self?.checkForUpdates() }
+        statusWindow.onOpenReleaseUrl = { urlStr in
+            guard UpdateChecker.isAllowedReleaseUrl(urlStr), let url = URL(string: urlStr) else { return }
+            NSWorkspace.shared.open(url)
+        }
+        statusWindow.onQuitRequested = { NSApp.terminate(nil) }
 
         coordinator.onStateChanged = { [weak self] state, reason in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.updateUIState(state, detail: reason)
+                let neg = self.coordinator.lastNegotiatedConfig
+                let modeLabel = neg.map { "\($0.width)×\($0.height) @ \($0.fps)Hz" } ?? ""
+                let detail = self.friendlyDetail(state: state, reason: reason, neg: neg)
+                self.updateUIState(state, detail: detail, modeLabel: modeLabel)
+
                 if state == .streaming {
                     self.statusWindow.clearPairingPin()
                     self.statusWindow.window?.orderOut(nil)
-                    self.displayWindow.presentFullscreen()
+                    let effW = neg?.width ?? self.currentTargetResolution().width
+                    let effH = neg?.height ?? self.currentTargetResolution().height
+                    self.displayWindow.present(mode: self.prefs.preferences.displayModePreset, width: effW, height: effH)
                 } else if state == .idle || state == .sleeping || state == .faulted || state == .reconnecting {
-                    self.displayWindow.hideFullscreen()
+                    self.displayWindow.hideDisplay()
                     if state != .sleeping && !self.isTerminating {
                         self.statusWindow.showWindow(nil)
                         self.statusWindow.window?.makeKeyAndOrderFront(nil)
@@ -179,6 +297,9 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
                 guard let self = self else { return }
                 self.discoveredHosts = hosts
                 self.statusWindow.updateHosts(hosts)
+                if self.coordinator.state == .idle, let first = hosts.first {
+                    self.updateUIState(.idle, detail: "有线 \(first.interfaceName) · 已发现 \(first.serviceName)")
+                }
                 if self.prefs.preferences.autoConnect,
                    self.coordinator.state == .idle,
                    let wired = hosts.first(where: { $0.isWiredEthernet }),
@@ -192,17 +313,91 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func friendlyDetail(state: ClientState, reason: String, neg: SessionConnectConfig?) -> String {
+        if reason.hasPrefix("stream_started_fallback:") {
+            let eff = reason.replacingOccurrences(of: "stream_started_fallback:", with: "")
+            return "已安全回退至 \(eff)"
+        }
+        if state == .streaming, let n = neg {
+            return "\(n.bitrateKbps / 1000) Mbps · \(self.prefs.preferences.displayModePreset == .windowed ? "窗口模式" : "无边框全屏")"
+        }
+        if state == .idle, let first = discoveredHosts.first {
+            return "有线 \(first.interfaceName) · 已发现 \(first.serviceName)"
+        }
+        return reason
+    }
+
+    private func refreshMenuBar() {
+        menuBar.update(
+            state: coordinator.state,
+            autoConnect: prefs.preferences.autoConnect,
+            codec: prefs.preferences.codecPreset,
+            displayMode: prefs.preferences.displayModePreset,
+            profileSummary: profileSummary()
+        )
+    }
+
     private func setAutoConnect(_ enabled: Bool) {
         prefs.update { $0.autoConnect = enabled }
         coordinator.autoReconnectEnabled = enabled
-        menuBar.update(state: coordinator.state, autoConnect: enabled, codec: prefs.preferences.codecPreset)
-        statusWindow.updatePreferences(codec: prefs.preferences.codecPreset, autoConnect: enabled)
+        statusWindow.updatePreferences(prefs: prefs.preferences)
+        refreshMenuBar()
+    }
+
+    private func setDisplayMode(_ mode: DisplayModePreset) {
+        prefs.update { $0.displayModePreset = mode }
+        displayWindow.switchDisplayMode(mode)
+        statusWindow.updatePreferences(prefs: prefs.preferences)
+        refreshMenuBar()
     }
 
     private func setCodecPreset(_ preset: CodecPreset) {
         prefs.update { $0.codecPreset = preset }
-        menuBar.update(state: coordinator.state, autoConnect: prefs.preferences.autoConnect, codec: preset)
-        statusWindow.updatePreferences(codec: preset, autoConnect: prefs.preferences.autoConnect)
+        statusWindow.updatePreferences(prefs: prefs.preferences)
+        refreshMenuBar()
+    }
+
+    private func copyDiagnosticsToClipboard() {
+        let m = statusWindow.model
+        var lines = [
+            "SideSpan macOS v\(SideSpanVersion.current())",
+            "状态：\(m.statusTitle) (\(m.statusDetail))",
+            "参数预设：\(profileSummary()) · \(prefs.preferences.codecPreset.displayName)",
+            "网络详情：\(m.networkSummaryDetail)"
+        ]
+        if let s = m.lastStats {
+            lines.append(String(format: "实时指标：%@ %dx%d @ %.1f FPS | RTT %u ms | enq %.2f ms | drop %d",
+                                s.codecName, s.width, s.height, s.fps, s.rttMs, s.enqueueMs, s.droppedFrames))
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(lines.joined(separator: "\n"), forType: .string)
+        m.copyFeedbackText = "已复制"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if self.statusWindow.model.copyFeedbackText == "已复制" {
+                self.statusWindow.model.copyFeedbackText = nil
+            }
+        }
+    }
+
+    private func checkForUpdates() {
+        let model = statusWindow.model
+        guard !model.isCheckingUpdate else { return }
+        model.isCheckingUpdate = true
+        model.updateMessage = nil
+        model.updateReleaseUrl = nil
+
+        Task {
+            let res = await UpdateChecker.checkLatest(currentVersion: SideSpanVersion.current())
+            DispatchQueue.main.async {
+                model.isCheckingUpdate = false
+                model.updateMessage = res.message
+                model.updateReleaseUrl = res.releaseUrl
+                if res.status == .updateAvailable {
+                    model.isUpdateAlertPresented = true
+                }
+            }
+        }
     }
 
     private func connectBestHost() {
@@ -212,13 +407,13 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             statusWindow.onConnectManual?(prefs.preferences.manualHost)
         } else {
             statusWindow.showWindow(nil)
-            updateUIState(.discovering, detail: "暂未发现 Windows 主机，请确认千兆网线已连接且 Windows SideSpan 正在运行。")
+            updateUIState(.discovering, detail: "暂未发现 Windows 主机")
         }
     }
 
     private func connectOrPair(host: DiscoveredHost) {
         guard let addr = host.preferredAddress else {
-            updateUIState(.faulted, detail: "主机缺少可用 IPv6/IPv4 地址。")
+            updateUIState(.faulted, detail: "主机缺少可用 IPv6/IPv4 地址")
             return
         }
         let normAddr = ScopeNormalizer.normalizeHostAddress(addr, localInterface: host.interfaceName)
@@ -237,7 +432,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
 
         pairingActive = true
         let pin = String(format: "%04d", Int.random(in: 0...9999))
-        updateUIState(.pairing, detail: "正在向 \(host.serviceName) 发起配对…")
+        updateUIState(.pairing, detail: "正在向 \(host.serviceName) 发起配对")
         statusWindow.showWindow(nil)
         statusWindow.showPairingPin(pin, hostLabel: host.serviceName, fingerprint: host.uuid.isEmpty ? "待核验" : host.uuid)
 
@@ -277,6 +472,9 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
 
     private func startStreamingSession(host: DiscoveredHost, normalizedAddr: String) {
         statusWindow.clearPairingPin()
+        let sz = currentTargetResolution()
+        let fps = prefs.preferences.frameRatePreset.rawValue
+        let bitrate = prefs.preferences.bitratePreset.rawValue
         let cfg = SessionConnectConfig(
             hostAddress: normalizedAddr,
             localInterface: host.interfaceName,
@@ -284,8 +482,12 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             httpPort: host.httpPort,
             httpsPort: host.httpsPort,
             heartbeatPort: UInt16(host.hbPort),
-            mode: "2560x1600x60",
-            codec: prefs.preferences.codecPreset
+            mode: "\(sz.width)x\(sz.height)x\(fps)",
+            codec: prefs.preferences.codecPreset,
+            width: sz.width,
+            height: sz.height,
+            fps: fps,
+            bitrateKbps: bitrate
         )
         _ = coordinator.connect(config: cfg)
     }
@@ -296,14 +498,14 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
 
         var streamCfg = STREAM_CONFIGURATION()
         LiInitializeStreamConfiguration(&streamCfg)
-        streamCfg.width = 2560
-        streamCfg.height = 1600
-        streamCfg.fps = 60
-        streamCfg.bitrate = 50000
+        streamCfg.width = Int32(config.width)
+        streamCfg.height = Int32(config.height)
+        streamCfg.fps = Int32(config.fps)
+        streamCfg.bitrate = Int32(config.bitrateKbps)
         streamCfg.packetSize = 1392
         streamCfg.streamingRemotely = STREAM_CFG_LOCAL
         streamCfg.audioConfiguration = Int32((0x3 << 16) | (2 << 8) | 0xCA)
-        streamCfg.clientRefreshRateX100 = 6000
+        streamCfg.clientRefreshRateX100 = Int32(config.fps * 100)
         streamCfg.colorSpace = COLORSPACE_REC_709
         streamCfg.colorRange = COLOR_RANGE_FULL
         streamCfg.encryptionFlags = ENCFLG_NONE
@@ -343,7 +545,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         var videoCallbacks = displayEngine.makeVideoCallbacks()
         var connCallbacks = displayEngine.makeConnectionCallbacks()
 
-        logger.info("Stream", "Starting LiStartConnection host=\(config.hostAddress) rtsp=\(rtspUrl) appVer=\(appVerStr) scm=\(serverScm) codec=\(config.codec.rawValue)")
+        logger.info("Stream", "Starting LiStartConnection host=\(config.hostAddress) mode=\(config.width)x\(config.height)@\(config.fps) bitrate=\(config.bitrateKbps)kbps codec=\(config.codec.rawValue)")
         let rc = config.hostAddress.withCString { addrC in
             rtspUrl.withCString { rtspC in
                 appVerStr.withCString { verC in
@@ -360,7 +562,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         streamRunning = (rc == 0)
-        logger.info("Stream", "LiStartConnection rc=\(rc) codec=\(config.codec.rawValue)")
+        logger.info("Stream", "LiStartConnection rc=\(rc) mode=\(config.width)x\(config.height)@\(config.fps) codec=\(config.codec.rawValue)")
         return streamRunning
     }
 
@@ -371,9 +573,9 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         logger.info("Stream", "LiStopConnection completed")
     }
 
-    private func updateUIState(_ state: ClientState, detail: String) {
-        menuBar.update(state: state, autoConnect: prefs.preferences.autoConnect, codec: prefs.preferences.codecPreset)
-        statusWindow.updateStatus(state: state, detail: detail)
+    private func updateUIState(_ state: ClientState, detail: String, modeLabel: String = "") {
+        statusWindow.updateStatus(state: state, detail: detail, modeLabel: modeLabel)
+        refreshMenuBar()
     }
 
     private func detectInterface(for addr: String) -> String {
@@ -427,73 +629,55 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func runIsolatedSelfTestAndPreview() {
-        // Verify pure system-adaptive invariant: window.appearance MUST be nil!
         guard statusWindow.window?.appearance == nil else {
             fputs("FAIL: window.appearance must remain nil for system-adaptive macOS 13–26 rendering!\n", stderr)
             exit(2)
         }
+        guard SideSpanNavTab.allCases.map(\.title) == ["连接", "显示", "通用", "维护与诊断", "关于"] else {
+            fputs("FAIL: macOS navigation tabs must match exact 5-tab layout!\n", stderr)
+            exit(3)
+        }
+
+        // Verify SleepPreventionGuard acquire/release cycle is idempotent and cleanly releases
+        let guardTest = SleepPreventionGuard()
+        guardTest.acquire(reason: "SideSpan self-test")
+        guard guardTest.isActive else {
+            fputs("FAIL: SleepPreventionGuard failed to acquire!\n", stderr)
+            exit(4)
+        }
+        guardTest.release()
+        guard !guardTest.isActive else {
+            fputs("FAIL: SleepPreventionGuard failed to release!\n", stderr)
+            exit(5)
+        }
 
         statusWindow.applyPreviewData()
-        menuBar.update(state: .discovering, autoConnect: true, codec: .hevc444)
+        refreshMenuBar()
 
         if let dir = previewCaptureDir {
             let dirURL = URL(fileURLWithPath: dir)
             try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-            let modeArg = CommandLine.arguments.firstIndex(of: "--preview-mode").flatMap { idx in
-                idx + 1 < CommandLine.arguments.count ? CommandLine.arguments[idx + 1] : nil
-            } ?? "all"
 
-            NSApp.setActivationPolicy(.regular)
-
-            if modeArg == "all" || modeArg == "light" {
-                NSApp.appearance = (modeArg == "light") ? nil : NSAppearance(named: .aqua)
-                let lightCtrl = StatusAndPairingWindowController()
-                lightCtrl.applyPreviewData()
-                lightCtrl.model.selectedTab = .connect
-                if let lw = lightCtrl.window {
-                    captureWindow(lw, to: dirURL.appendingPathComponent("mac-native-connect-light.png"), appearance: .aqua)
-                    lw.orderOut(nil)
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            let darkCtrl = StatusAndPairingWindowController()
+            darkCtrl.applyPreviewData()
+            if let dw = darkCtrl.window {
+                for (tab, filename) in [
+                    (SideSpanNavTab.connect, "mac-v11-connect-dark.png"),
+                    (SideSpanNavTab.display, "mac-v11-display-dark.png"),
+                    (SideSpanNavTab.general, "mac-v11-general-dark.png"),
+                    (SideSpanNavTab.maintenance, "mac-v11-maintenance-dark.png"),
+                    (SideSpanNavTab.about, "mac-v11-about-dark.png")
+                ] {
+                    darkCtrl.model.selectedTab = tab
+                    captureWindow(dw, to: dirURL.appendingPathComponent(filename), appearance: .darkAqua)
                 }
+                dw.orderOut(nil)
             }
-
-            if modeArg == "all" || modeArg == "dark" {
-                NSApp.appearance = (modeArg == "dark") ? nil : NSAppearance(named: .darkAqua)
-                let darkCtrl = StatusAndPairingWindowController()
-                darkCtrl.applyPreviewData()
-                if let dw = darkCtrl.window {
-                    darkCtrl.model.selectedTab = .connect
-                    captureWindow(dw, to: dirURL.appendingPathComponent("mac-native-connect-dark.png"), appearance: .darkAqua)
-
-                    darkCtrl.model.selectedTab = .display
-                    captureWindow(dw, to: dirURL.appendingPathComponent("mac-native-display.png"), appearance: .darkAqua)
-
-                    darkCtrl.model.selectedTab = .diagnostics
-                    captureWindow(dw, to: dirURL.appendingPathComponent("mac-native-diagnostics.png"), appearance: .darkAqua)
-
-                    // Render PairingSheetView standalone with semantic system windowBackgroundColor
-                    darkCtrl.showPairingPin("4829", hostLabel: "Y7000P", fingerprint: "SHA256:example-pinned-preview-only")
-                    let sheetRoot = PairingSheetView(model: darkCtrl.model)
-                        .background(Color(nsColor: .windowBackgroundColor))
-                    let sheetWin = NSWindow(
-                        contentRect: NSRect(x: 0, y: 0, width: 440, height: 320),
-                        styleMask: [.titled], backing: .buffered, defer: false
-                    )
-                    sheetWin.appearance = nil
-                    sheetWin.backgroundColor = .windowBackgroundColor
-                    let sheetHost = NSHostingController(rootView: sheetRoot)
-                    if #available(macOS 13.0, *) { sheetHost.sizingOptions = [] }
-                    sheetWin.contentViewController = sheetHost
-                    sheetWin.setContentSize(NSSize(width: 440, height: 320))
-                    captureWindow(sheetWin, to: dirURL.appendingPathComponent("mac-native-pairing-sheet.png"), appearance: .darkAqua)
-                    sheetWin.orderOut(nil)
-                    dw.orderOut(nil)
-                }
-            }
-
             NSApp.appearance = nil
         }
 
-        print("[SelfTest] SideSpan.app v\(SideSpanVersion.current()) OK (pure SwiftUI NavigationSplitView, appearance=nil, MenuBar template icon, HUD NSVisualEffectView)")
+        print("[SelfTest] SideSpan.app v\(SideSpanVersion.current()) OK (5 tabs, appearance=nil, Dock regular app, SleepPreventionGuard acquire/release, windowed mode)")
         NSApp.terminate(nil)
         exit(0)
     }
@@ -503,7 +687,8 @@ setbuf(stdout, nil)
 setbuf(stderr, nil)
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory) // LSUIElement menu bar app
+// Regular app so icon appears in Dock & Cmd+Tab while keeping MenuBar status item.
+app.setActivationPolicy(.regular)
 let delegate = SideSpanAppDelegate()
 app.delegate = delegate
 app.run()

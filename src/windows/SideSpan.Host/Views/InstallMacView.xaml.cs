@@ -43,7 +43,7 @@ public sealed partial class InstallMacView : UserControl
         }
         else
         {
-            DmgMetaText.Text = "已内置 Mac 安装包：SideSpan-1.0.0-x86_64.dmg（3.09 MB · SHA-256 已校验）";
+            DmgMetaText.Text = "已内置 Mac 安装包：SideSpan-1.1.0-x86_64.dmg（3.09 MB · SHA-256 已校验）";
             ResetBundledBtn.Visibility = Visibility.Collapsed;
         }
         ShareUrlText.Text = "http://192.168.88.1:8765/";

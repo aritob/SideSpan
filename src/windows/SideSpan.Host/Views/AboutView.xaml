@@ -1,0 +1,80 @@
+<UserControl
+    x:Class="SideSpan.Host.Views.AboutView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
+        <StackPanel Padding="32,20,32,24" Spacing="12" HorizontalAlignment="Stretch">
+            <StackPanel Spacing="4">
+                <TextBlock Text="关于" Style="{StaticResource TitleTextBlockStyle}" />
+                <TextBlock
+                    Text="查看版本与许可信息、检查更新或安全卸载程序。"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    TextWrapping="Wrap" />
+            </StackPanel>
+
+            <!-- About Main Card (monochrome circle-i glyph E946) -->
+            <Border
+                Padding="16"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8">
+                <Grid ColumnSpacing="16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="28" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon Glyph="&#xE946;" FontSize="22" VerticalAlignment="Center"
+                              Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="SideSpan" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                        <TextBlock Text="通过网线，使 Mac 成为 Windows 的低延迟拓展屏"
+                                   Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                        <TextBlock Text="GNU General Public License v3.0 (GPL-3.0) · 第三方声明见 THIRD_PARTY_NOTICES.md"
+                                   Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                        <TextBlock x:Name="VersionText" Text="v1.1.0" VerticalAlignment="Center"
+                                   Style="{StaticResource BodyStrongTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Button x:Name="CheckUpdateBtn" Content="检查更新" Click="OnCheckUpdateClick" AutomationProperties.Name="检查更新" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Uninstall Card (moved here to keep Maintenance & Diagnostics 1:1 symmetric with macOS) -->
+            <Border
+                Padding="16"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8">
+                <Grid ColumnSpacing="20">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="28" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon Glyph="&#xE74D;" FontSize="20" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="卸载 SideSpan" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                        <TextBlock x:Name="UninstallDescText"
+                                   Text="安全恢复主屏、清理开机自启与快捷方式，并移除本程序。"
+                                   Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                    </StackPanel>
+                    <Button Grid.Column="2" Content="卸载程序" Click="OnUninstallClick" VerticalAlignment="Center"
+                            AutomationProperties.Name="卸载 SideSpan" />
+                </Grid>
+            </Border>
+
+            <InfoBar
+                x:Name="FeedbackBar"
+                IsOpen="False"
+                Visibility="Collapsed"
+                IsClosable="True"
+                Closed="OnFeedbackClosed"
+                Severity="Informational"
+                Title="更新与操作提示" />
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>
