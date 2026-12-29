@@ -1,46 +1,33 @@
-# Changelog
+# 更新日志（Changelog）
 
-All notable changes to SideSpan are documented in this file.
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+本文件记录 **SideSpan** 的主要版本演进（遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；纯文档更新不递增版本号也不单独重出安装包）。
 
-## [1.0.0] - 2026-12-29
+## v1.0.0（2026-12-29）
 
-First open-source release (GPL-3.0) — 通过网线，使 Mac 成为 Windows 的低延迟拓展屏.
+SideSpan 首个正式开源版本（GNU GPL-3.0），通过一根千兆网线把旧 Intel MacBook 变成 Windows 的低延迟原生拓展屏。
 
-### Added — Windows Host (`SideSpan.Host` / `SideSpan.Core`)
-- Minimalist 5-item install/portable root layout (`SideSpan.exe` lightweight launcher, `runtime/`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `SUNSHINE_SOURCE_OFFER.txt`) with all .NET/WinUI dependencies moved to `runtime\host\` (redundant satellite locales pruned), unmodified private Sunshine in `runtime\sunshine\`, and matching macOS DMG pre-bundled in `runtime\mac\`.
-- Native **WinUI 3** unpackaged desktop app (`Microsoft.WindowsAppSDK.WinUI 1.8.260803003`, `MicaBackdrop`, 40 px extended titlebar, monochrome card `FontIcon` glyphs, dark/light system theme sync, 3-tab `NavigationView` `主页`/`安装 Mac 端`/`维护与诊断`, native rounded `DefaultContentDialogStyle` dialogs, Start Menu/Desktop shortcut buttons and Home About `ⓘ` card, safe Uninstall entry supporting both `unins000.exe` and portable cleanup, pure Win32 `Shell_NotifyIconW` tray + native `TrayMenuWindow` `MenuFlyout`, single instance, optional sign-in autostart) with a unified flat `#0078D4` dual-screen bridge icon (`SideSpan.ico`).
-- Sole display layout manager powered by Win32 `QueryDisplayConfig` / `SetDisplayConfig` (`SDC_VALIDATE` pre-check), identifying the virtual monitor strictly by `MonitorDevicePath` + EDID (never hardcoded `DISPLAY#` or raw `AdapterLuid`).
-- Idempotent virtual display activation (`2560×1600@60Hz`), preserving the primary display refresh rate (`165.04Hz` baseline).
-- Semantic crash recovery markers (`recovery-marker.json`) and `--recover-only` safe teardown CLI entry for uninstallation; automatic off-screen window rescue using `DWMWA_EXTENDED_FRAME_BOUNDS`.
-- Isolated private Sunshine lifecycle controller (`port 48989`, `address_family=both`, `dd_configuration_option=disabled`, `upnp/controller/keyboard/mouse=disabled`) with DPAPI-encrypted admin credentials, zero interference with user-installed Sunshine configs.
-- Sunshine `2026.1227+` compatibility: `AllowAutoRedirect=false` for `307 -> /welcome`, modern `GET /api/csrf-token` + `GET /api/pin` (`pairing_id`) + `POST /api/pin` pairing flow (with legacy fallback), dynamic `{GUID}` `output_name` resolution with shared log reads (`FileShare.ReadWrite | FileShare.Delete`), and persistent `MonitorDevicePath → {GUID}` caching.
-- Fast reconnect optimizations: cached `{GUID}` lookup, `80 ms` API readiness polling, one-shot `dxgi-info.exe` NVIDIA detection (`encoder = nvenc` when dGPU online, automatic fallback otherwise), and immediate `PushAckToActivePeerAsync` readiness push.
-- Dual-socket UDP 1 Hz heartbeat server (`AF_INET` + `AF_INET6`, never `DualMode ::`) with `NetworkChange.NetworkAddressChanged` hot-rebind, 500 ms VDD liveness patrol, and `UnexpectedExit` crash detection broadcasting `vdd_lost x3`.
-- Wired-only mDNS service advertisement (`_sidespan._udp.local.`).
-- In-app macOS installer view auto-loading the pre-bundled `runtime\mac\SideSpan-1.0.0-x86_64.dmg` (one-click direct read-only HTTP DMG serving with optional custom DMG override) plus a folded advanced SSH updater targeting `~/Applications`.
-- Unit test suite (`SideSpan.Core.Tests`, 48/48 passing).
+### Windows 主机端（`SideSpan.Host` / `SideSpan.Core`）
+- **真 WinUI 3 原生桌面应用**：基于 `Microsoft.WindowsAppSDK.WinUI 1.8.260803003` 构建（`MicaBackdrop` 材质、40 px 扩展标题栏、深/浅/跟随系统主题同步、左侧 3 页 `NavigationView`「主页 / 安装 Mac 端 / 维护与诊断」、标准 Win11 圆角 `ContentDialog` 配对与卸载确认弹窗、纯 Win32 `Shell_NotifyIconW` 托盘与原生 `MenuFlyout` 托盘菜单、单实例唤醒、可选开机自启动），配备双端统一的纯扁平经典系统蓝 `#0078D4` 双屏连接图标。
+- **极简 5 项根目录与开箱即用**：引入轻量无黑框入口启动器 `SideSpan.exe`，将全部运行时依赖与私有组件收束至 `runtime/`，并直接内置 `3.09 MB` 的 `SideSpan-1.0.0-x86_64.dmg`，在「安装 Mac 端」页面一键开启只读直连下载，免用户手动搜包（底部保留折叠的高级 SSH 推送更新入口，严格只写 `~/Applications`）。
+- **便捷维护入口**：主页「通用」新增一键创建/刷新「开始菜单 / 桌面」快捷方式，主页底部内置「关于」信息卡；「维护与诊断」新增安全卸载入口（安装版恢复主屏后调起 `unins000.exe`，便携版执行无残留自清理）。
+- **单一显示布局与防鬼屏**：由 Win32 `QueryDisplayConfig` / `SetDisplayConfig`（`SDC_VALIDATE` 预检）统一管理，严格按 `MonitorDevicePath` + EDID 识别虚拟屏（不依赖会跨重启漂移的 `DISPLAY#` 或 `AdapterLuid`），保持主屏原生高刷（基线 `165.04Hz`）；语义化崩溃恢复标记（`recovery-marker.json`）+ `--recover-only` 无图形会话安全清理 + `DWMWA_EXTENDED_FRAME_BOUNDS` 屏外窗口自动拉回。
+- **隔离私有 Sunshine 生命周期控制**：独立偏移端口（`48989`、`address_family=both`、`dd_configuration_option=disabled`、`upnp/controller/keyboard/mouse=disabled`）+ DPAPI 加密管理员凭据，零干扰用户原有 Sunshine 配置；完整兼容 Sunshine `2026.1227+`（`307 -> /welcome`、`CSRF + pairing_id` 配对流程、动态 `{GUID}` 解析与持久化缓存、独显直选 `encoder = nvenc`、80 ms 就绪轮询与即时 ACK 推送）。
+- **双栈独立 Socket 心跳与有线专属 mDNS**：独立 `AF_INET` + `AF_INET6` 双 UDP Socket（不使用 `DualMode ::`）、网卡插拔热重绑、500 ms 虚拟屏存活巡检、`UnexpectedExit` 毫秒级检测并连发 `vdd_lost x3` 防主屏泄漏，以及仅限直连有线网卡的 `_sidespan._udp.local.` mDNS 广播。
+- **单元测试**：`SideSpan.Core.Tests` 48/48 全部通过（0 警告 0 错误）。
 
-### Added — macOS Receiver (`SideSpan.app` / `SideSpanCore`)
-- Pure native **SwiftUI 4 + AppKit** macOS 13+ (`x86_64`, CLT-only) menu-bar app (`LSUIElement`) using `NavigationSplitView`, `Form.formStyle(.grouped)`, on-demand `.sheet` PIN pairing, official SF Symbols, `NSVisualEffectView` (`.hudWindow`) stats overlay, flat monochrome template menu-bar icon, and zero hardcoded `NSAppearance` (`window.appearance = nil`) so it automatically adapts across macOS 13–26. Statically linked against `moonlight-common-c`, customized `enet`, `nanors`, and OpenSSL 3.5.10 (`otool -L` zero Homebrew dependencies).
-- Hardware-accelerated VideoToolbox + `AVSampleBufferDisplayLayer` renderer forcing `kCMSampleAttachmentKey_DisplayImmediately`, borderless 16:10 fullscreen (`makeBackingLayer()`), and `HEVC 4:4:4 8-bit` preference with automatic fallback.
-- Full 5-step GameStream pairing (no Sunshine Web UI required) with isolated temporary keychain PKCS#12 import (`ss_import_p12_ephemeral`) preventing `login.keychain-db` certificate collisions, Keychain persistence (`dev.sidespan.client`), and fail-closed DER certificate pinning.
-- Decoupled SideSpan `hostUuid` vs Sunshine internal `uniqueid` and dynamic `"Desktop"` `appId` resolution via `/applist`.
-- Strict P0 anti-race gate: holds `/launch` until Windows confirms `ack(vddActive: true, streamReady: true)`.
-- Proper `.idle` transition on `vdd_lost("manual_restore" | "host_stopping")` (stops heartbeat and prevents auto-reconnect rebound); auto-restores status window when leaving fullscreen.
-- Keyboard shortcuts in fullscreen: `Ctrl+Opt+Shift+Q` (disconnect), `Ctrl+Opt+Shift+R` (flush/IDR recover), `Ctrl+Opt+Shift+S` (toggle stats HUD).
-- Strict ATS (`NSAllowsLocalNetworking=true` only; build script rejects `NSAllowsArbitraryLoads`).
-- Multi-resolution flat `#0078D4` `AppIcon.icns` (16–1024 px) matching Windows `SideSpan.ico`, generated purely with CoreGraphics/AppKit.
-- Unit test suite (`SideSpanCoreTests`, 49/49 passing).
+### macOS 接收端（`SideSpan.app` / `SideSpanCore`）
+- **随系统版本自适应的纯原生界面**：基于纯标准 **SwiftUI 4 + AppKit**（CLT 离线直编，免装完整 Xcode.app），严格保持 `window.appearance = nil`、零硬编码 RGB 卡片色与自绘边框，采用 `NavigationSplitView`、`Form.formStyle(.grouped)`、按需弹出的 4 位 PIN 原生 `.sheet`、官方 SF Symbols、原生 `NSVisualEffectView`（`.hudWindow`）统计浮层及纯扁平单色菜单栏模板图标，可随 macOS 13–26 系统版本自然演进。
+- **零依赖静态协议栈与零缓冲硬解**：静态链接 `moonlight-common-c`、定制 `enet`、`nanors` 与 `OpenSSL 3.5.10`（`otool -L` 零 Homebrew 动态库）；VideoToolbox + `AVSampleBufferDisplayLayer` 强制 `kCMSampleAttachmentKey_DisplayImmediately` 零缓冲渲染、`makeBackingLayer()` 无黑边 16:10 全屏，默认偏好 `HEVC 4:4:4 8-bit`（并支持自动回退）。
+- **完整应用内配对与安全隔离**：原生实现 5 步 GameStream 配对（免开 Sunshine 网页）、隔离临时钥匙串 PKCS#12 导入（`ss_import_p12_ephemeral` 防 `login.keychain-db` 冲突）、Keychain 持久化（`dev.sidespan.client`）与 fail-closed DER 证书固定；解耦 `hostUuid` 与 Sunshine 内部 `uniqueid` 并动态解析 `"Desktop"` `appId`。
+- **P0 防抢跑与零反弹**：严格等待 Windows 心跳确认 `ack(vddActive: true, streamReady: true)` 再发起 `/launch`；收到 `vdd_lost("manual_restore" | "host_stopping")` 时停心跳进入 `.idle`，彻底消除手动恢复主屏后的自动重连反弹；支持全屏快捷键 `⌃⌥⇧Q`（断开）、`⌃⌥⇧R`（刷新解码/IDR）、`⌃⌥⇧S`（性能统计浮层）；严格 ATS（仅开启 `NSAllowsLocalNetworking=true`，构建脚本硬拦截 `NSAllowsArbitraryLoads`）。
+- **单元测试**：`SideSpanCoreTests` 49/49 全部通过（0 警告 0 错误）。
 
-### Packaging & Compliance
-- Windows self-contained Inno Setup installer (`SideSpan-Setup-1.0.0-x64.exe`, 0 warnings / 0 errors) and portable archive (`SideSpan-Portable-1.0.0-win-x64.zip`) with strict runtime whitelist (zero private keys/configs/logs), scoped inbound firewall rules (`SideSpan-Host-TCP` / `SideSpan-Host-UDP`), VDD check/guidance, and clean `--recover-only` uninstall.
-- macOS compressed DMG (`SideSpan-1.0.0-x86_64.dmg`) with `/Applications` symlink, `首次打开说明.txt` (including ad-hoc Gatekeeper instructions), `LICENSE` (GPL-3.0), and `THIRD_PARTY_NOTICES.md`.
-- Parameterized `-RepoUrl` in `build-windows-release.ps1` / `SideSpan.iss` (no placeholder URLs).
-- Verified HTTP 200 upstream corresponding source URLs in `SUNSHINE_SOURCE_OFFER.txt` and `THIRD_PARTY_NOTICES.md`.
+### 打包与 GPL-3.0 合规
+- Windows 自包含 Inno Setup 安装包（`SideSpan-Setup-1.0.0-x64.exe`，默认 `C:\Program Files\SideSpan`，0 警告 0 错误，非空目录安全卸载加固）与绿色便携包（`SideSpan-Portable-1.0.0-win-x64.zip`），严格白名单零密钥/日志混入，随包提供 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`SUNSHINE_SOURCE_OFFER.txt` 与实测 HTTP 200 的上游对应源码地址。
+- macOS 压缩发行包（`SideSpan-1.0.0-x86_64.dmg`），内附扁平 `#0078D4` `AppIcon.icns`、`/Applications` 快捷方式、`首次打开说明.txt`、`LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
 
-### Known Limitations
-- macOS receiver builds target Intel `x86_64` (macOS 13+) for `v1.0.0`; Apple Silicon / Universal2 and Developer ID notarization are planned for future releases.
-- First-time launch on macOS requires one-time right-click → Open due to ad-hoc signing.
-- First cold start after reboot/cache miss may take longer while discovering and caching the virtual monitor's Sunshine `{GUID}`; subsequent warm reconnects take ~8 s end-to-end.
-- Three-display physical hot-plug testing was not available on the reference hardware (protected by multi-monitor semantic topology unit tests).
+### 已知限制
+- `v1.0.0` macOS 接收端目前面向 Intel `x86_64`（macOS 13+）；Apple Silicon / Universal2 与 Apple 公证规划在后续版本推进。
+- 因采用本地 ad-hoc 签名，macOS 首次启动需通过 Finder「右键 → 打开」放行一次。
+- 重启后首次冷启动需探测并缓存虚拟屏的 Sunshine `{GUID}`，耗时会略长；后续热重连约 `8 s` 内即可点亮副屏。
+- 测试基线现场未配备第三块实体显示器，多显示器拓扑保护已由单元测试覆盖。
