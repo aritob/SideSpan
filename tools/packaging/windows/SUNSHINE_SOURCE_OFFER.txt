@@ -1,0 +1,37 @@
+SideSpan — Bundled Sunshine Source Code Information (GPL-3.0)
+==============================================================
+
+SideSpan bundles an unmodified binary copy of Sunshine under `runtime\sunshine\`
+to run an isolated private streaming instance dedicated to the direct-cable
+extended display.
+
+Component : Sunshine
+License   : GNU General Public License v3.0 (GPL-3.0)
+Version   : 2026.1227.23746
+Commit    : d7ce2bdf4430017f2d0da71ec982e9f017320679
+Upstream  : https://github.com/SunshineStream/Sunshine
+
+Corresponding Source Code
+-------------------------
+The exact unmodified upstream source code for this build is publicly available
+at (verified HTTP 200):
+  - Commit : https://github.com/SunshineStream/Sunshine/commit/d7ce2bdf4430017f2d0da71ec982e9f017320679
+  - Tag    : https://github.com/SunshineStream/Sunshine/releases/tag/v2026.1227.23746
+  - Mirror : https://github.com/LizardByte/Sunshine/releases (redirects to SunshineStream/Sunshine)
+
+No patches or modifications were made to Sunshine by SideSpan.
+Copies of the GNU General Public License v3.0 (`LICENSE`) and third-party
+notices (`THIRD_PARTY_NOTICES.md`) are included in the same installation
+directory alongside this file.
+
+Included Runtime Files (Strict Whitelist)
+-----------------------------------------
+Only runtime binaries and assets are redistributed under `runtime\sunshine\`:
+  - sunshine.exe
+  - zlib1.dll
+  - assets\
+  - tools\dxgi-info.exe
+  - tools\audio-info.exe
+
+No user configuration files, certificates, private keys, pairing state,
+credentials, or logs are included in any SideSpan installer or archive.

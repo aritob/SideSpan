@@ -1,0 +1,4 @@
+module CMoonlightBridge [system] {
+    header "CMoonlightBridge.h"
+    export *
+}

@@ -1,0 +1,32 @@
+<ContentDialog
+    x:Class="SideSpan.Host.Views.PairingDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Style="{StaticResource DefaultContentDialogStyle}"
+    Title="配对 Mac 接收端"
+    PrimaryButtonText="确认配对"
+    CloseButtonText="取消"
+    DefaultButton="Primary">
+    <StackPanel Spacing="12" MinWidth="360">
+        <TextBlock
+            Text="在 Mac 端 SideSpan 窗口点击「连接」，然后将显示的 4 位配对码填入下方。首次配对完成后，后续连接均免输 PIN。"
+            Style="{StaticResource CaptionTextBlockStyle}"
+            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+            TextWrapping="Wrap" />
+        <TextBox
+            x:Name="PinBox"
+            Header="4 位配对码（PIN）"
+            PlaceholderText="例如 4829"
+            MaxLength="4"
+            KeyDown="OnPinKeyDown" />
+        <TextBox
+            x:Name="DeviceNameBox"
+            Header="设备备注名称"
+            PlaceholderText="MacBook" />
+        <InfoBar
+            x:Name="DialogFeedback"
+            IsOpen="False"
+            IsClosable="False"
+            Severity="Informational" />
+    </StackPanel>
+</ContentDialog>

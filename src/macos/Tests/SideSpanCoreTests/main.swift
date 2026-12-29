@@ -1,0 +1,404 @@
+import Foundation
+import Network
+import CMoonlightBridge
+#if canImport(SideSpanCore)
+import SideSpanCore
+#endif
+
+setbuf(stdout, nil)
+setbuf(stderr, nil)
+
+private var passedCount = 0
+private var failedCount = 0
+
+private func expect(_ condition: Bool, _ name: String, _ detail: String = "") {
+    if condition {
+        passedCount += 1
+        print("  [PASS] \(name)")
+    } else {
+        failedCount += 1
+        print("  [FAIL] \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+    }
+}
+
+private func waitUntil(_ timeoutMs: Int = 2000, _ predicate: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+    while Date() < deadline {
+        if predicate() { return true }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return predicate()
+}
+
+// MARK: - Mocks
+
+private final class MockPairingClient: PairingClientProtocol {
+    var launchCalls = 0
+    var lastLaunchedAppId: String?
+    var returnedRTSP = "rtspenc://[fe80::93da:d860:8c52:19ba%21]:48010"
+    var serverInfoUuid = "SUNSHINE-INTERNAL-UUID"
+    var appList: [AppEntry] = [AppEntry(id: "42", title: "Other"), AppEntry(id: "881448767", title: "Desktop")]
+    var recordsByUuid: [String: PairedServerRecord] = [
+        "HOST-UUID-1": PairedServerRecord(sunshineUniqueId: "SUNSHINE-INTERNAL-UUID", serverCertPEM: Data("DUMMY-CERT".utf8), hostName: "Y7000P")
+    ]
+
+    func fetchServerInfo(host: String, httpPort: Int) async throws -> ServerInfo {
+        return ServerInfo(
+            hostname: "Y7000P",
+            uniqueId: serverInfoUuid,
+            appVersion: "7.1.431.-1",
+            gfeVersion: "",
+            httpsPort: 48984,
+            pairStatus: 1,
+            currentGame: 0,
+            serverCodecModeSupport: 0
+        )
+    }
+
+    func fetchAppList(host: String, httpsPort: Int, serverCertPEM: Data) async throws -> [AppEntry] {
+        return appList
+    }
+
+    func launchApp(host: String, appId: String, mode: String, httpsPort: Int, serverCertPEM: Data,
+                   currentGame: Int, codecWant444: Bool) async throws -> LaunchResult {
+        launchCalls += 1
+        lastLaunchedAppId = appId
+        return LaunchResult(rtspSessionUrl: returnedRTSP, riKey: Data(repeating: 1, count: 16), riKeyId: 1, riKeyIv: Data(repeating: 0, count: 16))
+    }
+
+    func cancelSession(host: String, httpsPort: Int, serverCertPEM: Data) async {}
+
+    func pairedServerRecord(forHostUuid uuid: String) -> PairedServerRecord? {
+        return recordsByUuid[uuid.uppercased()]
+    }
+
+    func pairedServerCert(forHostUuid uuid: String) -> Data? {
+        return pairedServerRecord(forHostUuid: uuid)?.serverCertPEM
+    }
+}
+
+private final class MockHeartbeatTransport: HeartbeatTransportProtocol {
+    var onEvent: ((HeartbeatEvent) -> Void)?
+    var sentBye = 0
+    var sentSleep = 0
+    var stopped = 0
+    var startedHost: String?
+
+    func start(host: String, port: UInt16, sessionId: String, wantStream: Bool) -> Bool {
+        startedHost = host
+        return true
+    }
+
+    func setWantStream(_ wantStream: Bool) {}
+    func sendByeAndStop() { sentBye += 1 }
+    func sendSleepAndStop() { sentSleep += 1 }
+    func stop() { stopped += 1 }
+}
+
+private final class MockVideoDisplay: VideoDisplayProtocol {
+    var onStatsUpdated: ((StreamStats) -> Void)?
+    var onConnectionTerminated: ((Int32) -> Void)?
+    var clearCalls: [String] = []
+
+    func clearDisplayImmediate(reason: String) {
+        clearCalls.append(reason)
+    }
+
+    func recoverPipeline(reason: String, removeImage: Bool) {}
+}
+
+// MARK: - Helpers for Dual-Stack Loopback UDP Test
+
+private func runLoopbackUdpRoundTrip(isIPv6: Bool, name: String) {
+    let family = isIPv6 ? AF_INET6 : AF_INET
+    let srv = socket(family, SOCK_DGRAM, IPPROTO_UDP)
+    guard srv >= 0 else {
+        expect(false, name, "socket() failed")
+        return
+    }
+    defer { close(srv) }
+
+    var port: UInt16 = 0
+    if isIPv6 {
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = 0
+        addr.sin6_addr = in6addr_loopback
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(srv, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
+        }
+        guard rc == 0 else { expect(false, name, "bind6 failed"); return }
+        var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        _ = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(srv, $0, &len) }
+        }
+        port = UInt16(bigEndian: addr.sin6_port)
+    } else {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(srv, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard rc == 0 else { expect(false, name, "bind4 failed"); return }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(srv, $0, &len) }
+        }
+        port = UInt16(bigEndian: addr.sin_port)
+    }
+
+    var tv = timeval(tv_sec: 2, tv_usec: 0)
+    setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+    let gotAck = DispatchSemaphore(value: 0)
+    var ackMatched = false
+    let client = HeartbeatSessionClient(timeoutMs: 2000, intervalMs: 500)
+    client.onEvent = { evt in
+        if case let .ack(ack) = evt, ack.vddActive && ack.streamReady && ack.hostUuid == "TEST-UUID" {
+            ackMatched = true
+            gotAck.signal()
+        }
+    }
+
+    let ok = client.start(host: isIPv6 ? "::1" : "127.0.0.1", port: port, sessionId: "loop-1", wantStream: true)
+    expect(ok, "\(name) client start")
+
+    var buf = [UInt8](repeating: 0, count: 1024)
+    var peer = sockaddr_storage()
+    var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    let n = withUnsafeMutablePointer(to: &peer) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            recvfrom(srv, &buf, buf.count - 1, 0, $0, &peerLen)
+        }
+    }
+    var gotHb = false
+    if n > 0 {
+        buf[n] = 0
+        let msg = String(cString: buf)
+        gotHb = msg.contains("\"type\":\"hb\"") && msg.contains("\"wantStream\":true") && msg.contains("\"sessionId\":\"loop-1\"")
+        let reply = "{\"type\":\"ack\",\"seq\":0,\"vddActive\":true,\"streamReady\":true,\"sunshinePort\":48989,\"httpsPort\":48984,\"hostUuid\":\"TEST-UUID\",\"state\":\"streaming\"}\n"
+        reply.utf8.withContiguousStorageIfAvailable { p in
+            _ = withUnsafePointer(to: &peer) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(srv, p.baseAddress, p.count, 0, $0, peerLen)
+                }
+            }
+        }
+    }
+    _ = gotAck.wait(timeout: .now() + 2.0)
+    client.stop()
+    expect(gotHb && ackMatched, "\(name) round-trip hb->ack")
+}
+
+// MARK: - Optional Cross-Machine Smoke Mode
+
+if CommandLine.arguments.contains("--hb-smoke") {
+    guard let hostIdx = CommandLine.arguments.firstIndex(of: "--host"), hostIdx + 1 < CommandLine.arguments.count,
+          let portIdx = CommandLine.arguments.firstIndex(of: "--port"), portIdx + 1 < CommandLine.arguments.count,
+          let port = UInt16(CommandLine.arguments[portIdx + 1]) else {
+        print("Usage: SideSpanCoreTests --hb-smoke --host <addr> --port <port>")
+        exit(2)
+    }
+    let host = CommandLine.arguments[hostIdx + 1]
+    let done = DispatchSemaphore(value: 0)
+    var sawWaitAck = false
+    var sawReadyAck = false
+    var sawVddLost = false
+    let client = HeartbeatSessionClient(timeoutMs: 4000, intervalMs: 300)
+    client.onEvent = { evt in
+        switch evt {
+        case .ack(let ack):
+            print("[SMOKE] ACK seq=\(ack.seq) vddActive=\(ack.vddActive) streamReady=\(ack.streamReady) state=\(ack.state) uuid=\(ack.hostUuid)")
+            if !ack.vddActive && !ack.streamReady { sawWaitAck = true }
+            if ack.vddActive && ack.streamReady { sawReadyAck = true }
+        case .vddLost(let reason):
+            print("[SMOKE] VDD_LOST reason=\(reason)")
+            sawVddLost = true
+            done.signal()
+        case .timeout(let ms):
+            print("[SMOKE] TIMEOUT \(ms)ms")
+            done.signal()
+        }
+    }
+    guard client.start(host: host, port: port, sessionId: "cross-smoke-1", wantStream: true) else {
+        print("[SMOKE] FAIL start")
+        exit(3)
+    }
+    _ = done.wait(timeout: .now() + 8.0)
+    client.sendByeAndStop()
+    let pass = sawWaitAck && sawReadyAck && sawVddLost
+    print("[SMOKE] RESULT host=\(host) waitAck=\(sawWaitAck) readyAck=\(sawReadyAck) vddLost=\(sawVddLost) pass=\(pass)")
+    exit(pass ? 0 : 4)
+}
+
+// MARK: - Unit Test Suite
+
+print("=== SideSpanCoreTests (v\(SideSpanVersion.current())) ===")
+
+// 1. ScopeNormalizerTests
+print("[1] ScopeNormalizerTests")
+expect(ScopeNormalizer.normalizeHostAddress("fe80::93da:d860:8c52:19ba%21", localInterface: "en7") == "fe80::93da:d860:8c52:19ba%en7", "replace Windows %21 with %en7")
+expect(ScopeNormalizer.normalizeHostAddress("fe80::93da:d860:8c52:19ba", localInterface: "en7") == "fe80::93da:d860:8c52:19ba%en7", "append missing %en7 on fe80::")
+expect(ScopeNormalizer.normalizeHostAddress("192.168.88.1", localInterface: "en7") == "192.168.88.1", "leave IPv4 unchanged")
+expect(ScopeNormalizer.formatURLHost("fe80::93da:d860:8c52:19ba%21", localInterface: "en7") == "[fe80::93da:d860:8c52:19ba%25en7]", "RFC 6874 URL encoding")
+expect(ScopeNormalizer.normalizeRTSPURL("rtspenc://[fe80::93da:d860:8c52:19ba%21]:48010", localInterface: "en7") == "rtspenc://[fe80::93da:d860:8c52:19ba%en7]:48010", "normalize rtspSessionUrl %21 -> %en7")
+
+// 2. HeartbeatContractTests
+print("[2] HeartbeatContractTests")
+let hbJson = HeartbeatCodec.encodeHeartbeat(seq: 5, sessionId: "abc", wantStream: true)
+expect(hbJson.contains("\"type\":\"hb\"") && hbJson.contains("\"seq\":5") && hbJson.contains("\"wantStream\":true") && hbJson.hasSuffix("\n"), "encodeHeartbeat matches PLAN007 contract")
+expect(HeartbeatCodec.encodeBye(sessionId: "abc").contains("\"type\":\"bye\""), "encodeBye")
+expect(HeartbeatCodec.encodeSleep(sessionId: "abc").contains("\"type\":\"sleep\""), "encodeSleep")
+if case let .ack(ack) = HeartbeatCodec.decodeServerMessage("{\"type\":\"ack\",\"seq\":9,\"vddActive\":true,\"streamReady\":false,\"sunshinePort\":48989,\"httpsPort\":48984,\"hostUuid\":\"U1\",\"state\":\"activatingdisplay\"}\n") {
+    expect(ack.seq == 9 && ack.vddActive && !ack.streamReady && ack.sunshinePort == 48989 && ack.hostUuid == "U1", "decode ack payload")
+} else {
+    expect(false, "decode ack payload")
+}
+if case let .vddLost(reason) = HeartbeatCodec.decodeServerMessage("{\"type\":\"vdd_lost\",\"reason\":\"sunshine_exited\"}\n") {
+    expect(reason == "sunshine_exited", "decode vdd_lost payload")
+} else {
+    expect(false, "decode vdd_lost payload")
+}
+runLoopbackUdpRoundTrip(isIPv6: false, name: "IPv4 loopback UDP")
+runLoopbackUdpRoundTrip(isIPv6: true, name: "IPv6 loopback UDP")
+
+// 3. SessionCoordinatorP0GateTests
+print("[3] SessionCoordinatorP0GateTests")
+do {
+    let pairing = MockPairingClient()
+    let hb = MockHeartbeatTransport()
+    let display = MockVideoDisplay()
+    var startedRtsp: String?
+    var stopCalls = 0
+    let coord = SessionCoordinator(
+        pairing: pairing, heartbeat: hb, display: display,
+        onStartStream: { rtsp, _, _ in startedRtsp = rtsp; return true },
+        onStopStream: { stopCalls += 1 }
+    )
+    let cfg = SessionConnectConfig(hostAddress: "fe80::93da:d860:8c52:19ba%21", localInterface: "en7", expectedHostUuid: "HOST-UUID-1")
+    expect(coord.connect(config: cfg), "coordinator connect")
+    expect(hb.startedHost == "fe80::93da:d860:8c52:19ba%en7", "coordinator normalized host scope")
+
+    // Gate must HOLD /launch while vddActive=false or streamReady=false
+    hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: false, streamReady: false, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "activatingdisplay")))
+    hb.onEvent?(.ack(HeartbeatAck(seq: 2, vddActive: true, streamReady: false, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "activatingdisplay")))
+    Thread.sleep(forTimeInterval: 0.08)
+    expect(pairing.launchCalls == 0, "P0 gate blocks /launch when streamReady=false")
+
+    // Once BOTH true, /launch proceeds and rtspSessionUrl %21 -> %en7
+    hb.onEvent?(.ack(HeartbeatAck(seq: 3, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming")))
+    expect(waitUntil(1500) { coord.state == .streaming }, "enters streaming after vddActive+streamReady")
+    expect(pairing.launchCalls == 1, "exactly 1 /launch call")
+    expect(pairing.lastLaunchedAppId == "881448767", "auto-resolved Desktop appId decoupled from hostUuid")
+    expect(startedRtsp == "rtspenc://[fe80::93da:d860:8c52:19ba%en7]:48010", "rtspSessionUrl zone normalized")
+
+    // PinningSessionDelegate fail-closed checks
+    expect(!PinningSessionDelegate.shouldTrustLeafDER(expectedDER: Data([1, 2, 3]), actualDER: nil), "pinning fail-closed when leaf missing")
+    expect(!PinningSessionDelegate.shouldTrustLeafDER(expectedDER: Data([1, 2, 3]), actualDER: Data()), "pinning fail-closed when leaf empty")
+    expect(!PinningSessionDelegate.shouldTrustLeafDER(expectedDER: Data([1, 2, 3]), actualDER: Data([4, 5, 6])), "pinning fail-closed when leaf mismatched")
+    expect(PinningSessionDelegate.shouldTrustLeafDER(expectedDER: Data([1, 2, 3]), actualDER: Data([1, 2, 3])), "pinning allows exact match")
+
+    // vdd_lost("display_gone") clears display & stops stream immediately
+    hb.onEvent?(.vddLost(reason: "display_gone"))
+    expect(stopCalls == 1 && display.clearCalls.last == "vdd_lost:display_gone", "vdd_lost(display_gone) clears display immediately")
+
+    // willSleep sends sleep & clears display
+    coord.handleSystemWillSleep()
+    expect(hb.sentSleep == 1 && coord.state == .sleeping, "willSleep sends sleep and enters sleeping")
+}
+do {
+    let pairing = MockPairingClient()
+    let hb = MockHeartbeatTransport()
+    let display = MockVideoDisplay()
+    let coord = SessionCoordinator(pairing: pairing, heartbeat: hb, display: display, onStartStream: { _, _, _ in true }, onStopStream: {})
+    coord.connect(config: SessionConnectConfig(hostAddress: "192.168.88.1", localInterface: "en7", expectedHostUuid: "HOST-UUID-1"))
+    hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "EVIL-OTHER-UUID", state: "streaming")))
+    expect(waitUntil(1000) { coord.state == .faulted }, "host UUID mismatch faults before /launch")
+    expect(pairing.launchCalls == 0, "no /launch on UUID mismatch")
+    expect(hb.sentBye == 1, "host UUID mismatch stops heartbeat")
+}
+do {
+    let pairing = MockPairingClient()
+    let hb = MockHeartbeatTransport()
+    let display = MockVideoDisplay()
+    let coord = SessionCoordinator(pairing: pairing, heartbeat: hb, display: display, onStartStream: { _, _, _ in false }, onStopStream: {})
+    coord.connect(config: SessionConnectConfig(hostAddress: "192.168.88.1", localInterface: "en7", expectedHostUuid: "HOST-UUID-1"))
+    hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming")))
+    expect(waitUntil(1000) { coord.state == .faulted }, "stream_start_failed transitions to faulted")
+    expect(hb.sentBye == 1, "stream_start_failed stops heartbeat to prevent 1Hz retry storm")
+    hb.onEvent?(.ack(HeartbeatAck(seq: 2, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming")))
+    Thread.sleep(forTimeInterval: 0.05)
+    expect(pairing.launchCalls == 1, "no repeated /launch after stream_start_failed")
+}
+do {
+    let pairing = MockPairingClient()
+    let hb = MockHeartbeatTransport()
+    let display = MockVideoDisplay()
+    var stops = 0
+    let coord = SessionCoordinator(pairing: pairing, heartbeat: hb, display: display, onStartStream: { _, _, _ in true }, onStopStream: { stops += 1 })
+    coord.autoReconnectEnabled = true
+    coord.connect(config: SessionConnectConfig(hostAddress: "192.168.88.1", localInterface: "en7", expectedHostUuid: "HOST-UUID-1"))
+    hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming")))
+    expect(waitUntil(1000) { coord.state == .streaming }, "streaming before manual_restore")
+    hb.onEvent?(.vddLost(reason: "manual_restore"))
+    expect(coord.state == .idle && hb.stopped == 1 && stops == 1, "vdd_lost(manual_restore) enters idle and stops heartbeat without rebound")
+    hb.onEvent?(.ack(HeartbeatAck(seq: 2, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "waitingformac")))
+    Thread.sleep(forTimeInterval: 0.05)
+    expect(pairing.launchCalls == 1 && coord.state == .idle, "manual_restore blocks auto-relaunch on stale ack")
+
+    // host_stopping also enters idle with heartbeat stopped
+    coord.connect(config: SessionConnectConfig(hostAddress: "192.168.88.1", localInterface: "en7", expectedHostUuid: "HOST-UUID-1"))
+    hb.onEvent?(.vddLost(reason: "host_stopping"))
+    expect(coord.state == .idle && hb.stopped == 2, "vdd_lost(host_stopping) enters idle and stops heartbeat")
+}
+
+// 4. AnnexBParserTests
+print("[4] AnnexBParserTests")
+let annexB = Data([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x99])
+let nalus = AnnexBParser.splitNALUs(annexB)
+expect(nalus.count == 3, "split 3 mixed 3/4-byte start code NALUs")
+expect(nalus[0] == Data([0x67, 0x42]) && nalus[1] == Data([0x68, 0xCE]) && nalus[2] == Data([0x65, 0x88, 0x99]), "exact NALU payloads")
+let packed = AnnexBParser.packLengthPrefixedAVCC(nalus)
+expect(packed.prefix(4) == Data([0, 0, 0, 2]) && packed.count == (4 + 2) + (4 + 2) + (4 + 3), "4-byte BE AVCC packing")
+
+// 5. LogRedactorTests
+print("[5] LogRedactorTests")
+let dirty = "Authorization: Basic c2VjcmV0\npin=1234 riKey=deadbeef0123\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n-----END PRIVATE KEY-----"
+let clean = LogRedactor.redact(dirty)
+expect(!clean.contains("c2VjcmV0") && !clean.contains("1234") && !clean.contains("deadbeef0123") && !clean.contains("MIIEvQIBADAN"), "redacts auth/pin/riKey/PEM")
+expect(clean.contains("[REDACTED]") && clean.contains("[REDACTED_PEM_BLOCK]"), "redaction placeholders present")
+
+// 6. CryptoAndIdentityTests
+print("[6] CryptoAndIdentityTests")
+do {
+    let gen = try CryptoIdentityHelper.generateIdentity()
+    expect(gen.identity.uniqueId.count == 16, "16-hex uniqueId")
+    expect(gen.identity.certPEM.count > 200 && gen.identity.keyPEM.count > 200, "RSA-2048 cert+key PEM generated")
+    expect(gen.p12Data.count > 500, "3DES+SHA-1 PKCS#12 generated in memory")
+    expect(CryptoIdentityHelper.sha256Hex(of: gen.identity.certPEM).count == 64, "SHA-256 fingerprint hex")
+    let tmpKc = "/tmp/ss-unit-\(UUID().uuidString).keychain-db"
+    var rawId: UnsafeMutableRawPointer?
+    var rawKc: UnsafeMutableRawPointer?
+    let impRc = gen.p12Data.withUnsafeBytes { buf in
+        ss_import_p12_ephemeral(buf.bindMemory(to: UInt8.self).baseAddress, gen.p12Data.count, CryptoIdentityHelper.ephemeralP12Pass, tmpKc, &rawId, &rawKc)
+    }
+    expect(impRc == 0 && rawId != nil && rawKc != nil, "ephemeral keychain PKCS#12 import returns SecIdentity")
+    if let p = rawId { _ = Unmanaged<SecIdentity>.fromOpaque(p).takeRetainedValue() }
+    ss_cleanup_temp_keychain(rawKc, tmpKc)
+} catch {
+    expect(false, "CryptoIdentityHelper.generateIdentity()", "\(error)")
+}
+
+// 7. VersionAndNetworkSmokeTests
+print("[7] VersionAndNetworkSmokeTests")
+expect(SideSpanVersion.current() == "1.0.0", "reads single-source-of-truth VERSION=1.0.0", "got \(SideSpanVersion.current())")
+let browser = NWBrowser(for: .bonjour(type: "_sidespan._udp", domain: "local."), using: NWParameters())
+browser.cancel()
+expect(true, "Network.NWBrowser available on macOS 13 CLT")
+
+print("=== SUMMARY: passed=\(passedCount) failed=\(failedCount) ===")
+exit(failedCount == 0 ? 0 : 1)

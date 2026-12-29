@@ -1,0 +1,285 @@
+using System.Net.NetworkInformation;
+using SideSpan.Core.Display;
+using SideSpan.Core.Network;
+using SideSpan.Core.Orchestration;
+using SideSpan.Core.Storage;
+using SideSpan.Core.Streaming;
+
+namespace SideSpan.Host.ViewModels;
+
+public sealed record HostStatusSnapshot(
+    HostState State,
+    string Headline,
+    string Subtitle,
+    string DetailLine,
+    string AdapterSummary,
+    string DirectIPv4,
+    string VddSummary,
+    string SunshineSummary,
+    bool IsHealthy,
+    bool IsWarning);
+
+/// <summary>
+/// Framework-agnostic host controller state model consumed by WinUI 3 views.
+/// Zero WPF/WinForms dependencies.
+/// </summary>
+public sealed class HostUiState
+{
+    private readonly AppPaths _paths;
+    private readonly HostSettingsStore _settingsStore;
+    private readonly CredentialStore _credStore;
+    private readonly DiagnosticLogger _logger;
+    private readonly StartupRegistryHelper _startupHelper;
+    private readonly bool _isIsolated;
+    private readonly Func<Task> _onRestorePrimary;
+    private readonly Func<Task> _onEnsurePairingReady;
+    private readonly Action<string> _onThemeChanged;
+
+    private HostSettings _settings;
+    private HostState _state = HostState.WaitingForMac;
+    private string _stateReason = "waiting";
+    private string _directIPv4 = "192.168.88.1";
+    private string _adapterSummary = "自动检测中…";
+    private string _vddSummary = "检测中…";
+    private string _sunshineSummary = "端口 48989 · 隔离私有实例 · 零干扰原有配置";
+
+    public HostUiState(
+        AppPaths paths,
+        HostSettingsStore settingsStore,
+        CredentialStore credStore,
+        DiagnosticLogger logger,
+        StartupRegistryHelper startupHelper,
+        bool isIsolated,
+        Func<Task> onRestorePrimary,
+        Action<string> onThemeChanged,
+        Func<Task>? onEnsurePairingReady = null)
+    {
+        _paths = paths;
+        _settingsStore = settingsStore;
+        _credStore = credStore;
+        _logger = logger;
+        _startupHelper = startupHelper;
+        _isIsolated = isIsolated;
+        _onRestorePrimary = onRestorePrimary;
+        _onThemeChanged = onThemeChanged;
+        _onEnsurePairingReady = onEnsurePairingReady ?? (() => Task.CompletedTask);
+        _settings = _settingsStore.LoadOrCreate();
+    }
+
+    public AppPaths Paths => _paths;
+    public HostSettingsStore SettingsStore => _settingsStore;
+    public DiagnosticLogger Logger => _logger;
+    public bool IsIsolated => _isIsolated;
+    public string AppVersionText => $"v{typeof(HostUiState).Assembly.GetName().Version?.ToString(3) ?? "1.0.0"}";
+    public string DirectIPv4 => _directIPv4;
+    public string LastPairedDeviceName => string.IsNullOrWhiteSpace(_settings.LastPairedDeviceName) ? "MacBook" : _settings.LastPairedDeviceName;
+    public bool AutoStartEnabled => _settings.AutoStartEnabled;
+    public string VirtualDisplaySide => string.Equals(_settings.VirtualDisplaySide, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
+    public string? PreferredAdapterName => _settings.PreferredAdapterName;
+
+    public string ThemePreference => _settings.Theme?.ToLowerInvariant() switch
+    {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system"
+    };
+
+    public event Action<HostStatusSnapshot>? SnapshotChanged;
+
+    public IReadOnlyList<string> GetAdapterOptions()
+    {
+        var list = new List<string> { "自动检测直连有线网卡" };
+        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces().Where(DirectAdapterSelector.IsEligibleWiredAdapter))
+        {
+            if (!list.Contains(nic.Name))
+                list.Add(nic.Name);
+        }
+        if (!string.IsNullOrWhiteSpace(_settings.PreferredAdapterName) && !list.Contains(_settings.PreferredAdapterName))
+            list.Add(_settings.PreferredAdapterName);
+        return list;
+    }
+
+    public string SelectedAdapterDisplay => string.IsNullOrWhiteSpace(_settings.PreferredAdapterName)
+        ? "自动检测直连有线网卡"
+        : _settings.PreferredAdapterName!;
+
+    public void SetPreferredAdapter(string displayChoice)
+    {
+        string? pref = displayChoice == "自动检测直连有线网卡" ? null : displayChoice;
+        if (_settings.PreferredAdapterName == pref) return;
+        _settings = _settings with { PreferredAdapterName = pref };
+        _settingsStore.Save(_settings);
+        RefreshEnvironment();
+    }
+
+    public void SetVirtualDisplaySide(string side)
+    {
+        string normalized = string.Equals(side, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
+        if (_settings.VirtualDisplaySide == normalized) return;
+        _settings = _settings with { VirtualDisplaySide = normalized };
+        _settingsStore.Save(_settings);
+    }
+
+    public (bool Ok, string Message) SetAutoStart(bool enabled)
+    {
+        _settings = _settings with { AutoStartEnabled = enabled };
+        _settingsStore.Save(_settings);
+        string exePath = Services.AppLayout.LauncherExePath;
+        try
+        {
+            if (!_isIsolated)
+                _startupHelper.SetEnabled(enabled, exePath, "--minimized");
+            return (true, enabled ? "已开启开机自启动（登录后静默驻留托盘）。" : "已关闭开机自启动。");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Settings", "Failed to toggle startup registry key", ex);
+            return (false, $"开机自启动设置失败：{ex.Message}");
+        }
+    }
+
+    public void SetTheme(string theme)
+    {
+        string normalized = theme is "light" or "dark" ? theme : "system";
+        _settings = _settings with { Theme = normalized };
+        _settingsStore.Save(_settings);
+        _onThemeChanged(normalized);
+    }
+
+    public void ApplyHostState(HostState state, string reason)
+    {
+        _state = state;
+        _stateReason = reason;
+        RaiseSnapshot();
+    }
+
+    public void ApplyPreviewSnapshot()
+    {
+        _state = HostState.Streaming;
+        _stateReason = "preview";
+        _directIPv4 = "192.168.88.1";
+        _adapterSummary = "以太网 · 已连接 · IPv4 192.168.88.1 · IPv6 fe80::93da:d860:8c52:19ba%21";
+        _vddSummary = "VDD by MTT (2560×1600 @ 60Hz) · 已启用";
+        _sunshineSummary = "端口 48989 · 隔离私有实例（nvenc）· 零干扰原有配置";
+        RaiseSnapshot();
+    }
+
+    public void RefreshEnvironment()
+    {
+        if (_isIsolated)
+        {
+            RaiseSnapshot();
+            return;
+        }
+        try
+        {
+            var adapter = DirectAdapterSelector.FindDirectAdapter(_settings.PreferredAdapterName);
+            if (adapter != null)
+            {
+                _directIPv4 = adapter.IPv4Address?.ToString() ?? "192.168.88.1";
+                string v6 = adapter.IPv6LinkLocalAddress?.ToString() ?? "未获取";
+                _adapterSummary = $"{adapter.Name} · {(adapter.IsUp ? "已连接" : "未插线")} · IPv4 {_directIPv4} · IPv6 {v6}";
+            }
+            else
+            {
+                _adapterSummary = "未检测到直连千兆有线网卡";
+            }
+
+            var all = DisplayTopology.Enumerate(activeOnly: false);
+            var vdd = all.FirstOrDefault(DisplayManager.BuildMatcher(null, null));
+            _vddSummary = vdd == null
+                ? "未检测到 Virtual Display Driver (MttVDD)"
+                : $"{vdd.FriendlyName} (2560×1600 @ 60Hz) · {(vdd.IsActive ? "已启用" : "待机中")}";
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn("UI", $"Environment refresh warning: {ex.Message}");
+        }
+        RaiseSnapshot();
+    }
+
+    public HostStatusSnapshot CurrentSnapshot()
+    {
+        (string head, string sub, bool healthy, bool warn) = _state switch
+        {
+            HostState.Streaming => ("扩展副屏运行中", "2560×1600 @ 60Hz · HEVC 4:4:4 · 主屏保持原生高刷", true, false),
+            HostState.ActivatingDisplay => ("正在准备副屏", "正在唤醒虚拟屏并绑定隔离串流实例…", false, true),
+            HostState.Recovering => ("正在恢复主屏", $"正在停止串流并拉回离屏窗口（{_stateReason}）", false, true),
+            HostState.Faulted => ("异常需处理", $"原因：{_stateReason}。请点击「恢复主屏」或导出脱敏日志。", false, true),
+            HostState.WaitingForMac => ("等待 Mac 连接", "mDNS _sidespan._udp.local 已在直连有线口广播", true, false),
+            _ => ("服务待机", "等待启动", false, false)
+        };
+        return new HostStatusSnapshot(_state, head, sub, _adapterSummary, _adapterSummary, _directIPv4, _vddSummary, _sunshineSummary, healthy, warn);
+    }
+
+    public async Task<(bool Ok, string Message)> RestorePrimaryAsync()
+    {
+        try
+        {
+            await _onRestorePrimary();
+            return (true, "已安全恢复主屏并拉回离屏窗口。");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("UI", "Manual restore failed", ex);
+            return (false, $"恢复主屏失败：{ex.Message}");
+        }
+    }
+
+    public async Task<(bool Ok, string Message)> SubmitPairingPinAsync(string pin, string deviceName)
+    {
+        string cleanPin = pin.Trim();
+        if (cleanPin.Length != 4 || !cleanPin.All(char.IsDigit))
+            return (false, "请输入 4 位数字配对码（PIN）。");
+
+        if (_isIsolated)
+            return (true, $"隔离测试模式：已校验 4 位配对码（设备：{deviceName}）。");
+
+        try
+        {
+            await _onEnsurePairingReady();
+            var creds = _credStore.TryLoad();
+            if (creds == null)
+                return (false, "私有串流实例初始化失败，请查看脱敏日志。");
+
+            int webUiPort = SunshineConfigBuilder.GetWebUiPort(SunshineConfigBuilder.DefaultBasePort);
+            using var api = new SunshineApiClient(webUiPort, useHttps: true, _logger);
+            string name = string.IsNullOrWhiteSpace(deviceName) ? "MacBook" : deviceName.Trim();
+            var res = await api.SubmitPinAsync(creds, cleanPin, name);
+            if (res.Success)
+            {
+                _settings = _settings with { LastPairedDeviceName = name };
+                _settingsStore.Save(_settings);
+                return (true, $"已成功配对设备「{name}」，后续连接免输 PIN。");
+            }
+
+            string hint = res.ErrorKind switch
+            {
+                SunshineApiErrorKind.Conflict => "已有配对请求正在处理，请等待几秒后重试（409）。",
+                SunshineApiErrorKind.Unauthorized => "管理凭据校验失败（401），请重启 SideSpan 重试。",
+                SunshineApiErrorKind.BadRequest => "配对码无效或已过期（400），请在 Mac 端重新发起配对。",
+                _ => $"配对失败：{res.Message}"
+            };
+            return (false, hint);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"配对异常：{ex.Message}");
+        }
+    }
+
+    public (bool Ok, string Message) ExportRedactedLogs(string targetFilePath)
+    {
+        try
+        {
+            _logger.ExportRedactedToFile(targetFilePath);
+            return (true, $"已导出脱敏诊断日志：{Path.GetFileName(targetFilePath)}");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"导出日志失败：{ex.Message}");
+        }
+    }
+
+    private void RaiseSnapshot() => SnapshotChanged?.Invoke(CurrentSnapshot());
+}

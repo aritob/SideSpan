@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="SideSpan">
+  <!-- Pure flat classic system blue squircle container (no glow, shadow, gradient, or bevel) -->
+  <rect x="64" y="64" width="896" height="896" rx="200" ry="200" fill="#0078D4" />
+
+  <!-- Left primary display (flat crisp white outline) -->
+  <rect x="176" y="328" width="308" height="368" rx="44" ry="44" fill="none" stroke="#FFFFFF" stroke-width="52" />
+
+  <!-- Right extended display (flat solid white inner accent panel) -->
+  <rect x="540" y="328" width="308" height="368" rx="44" ry="44" fill="#FFFFFF" fill-opacity="0.24" stroke="#FFFFFF" stroke-width="52" />
+
+  <!-- Flat spanning bridge bar uniting both displays -->
+  <rect x="372" y="476" width="280" height="72" rx="36" ry="36" fill="#FFFFFF" />
+</svg>

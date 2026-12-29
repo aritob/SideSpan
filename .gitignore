@@ -1,0 +1,49 @@
+# Secrets & local backups (NEVER commit)
+backups/
+*.key
+*.pem
+*.pfx
+*.p12
+*.plist
+sunshine_state.json
+credentials/
+
+# Local-only planning, review & progress docs (not pushed to public repo)
+/docs/
+/.local/
+
+# Logs & temp artifacts
+logs/
+*.log
+*.log.*
+tmp/
+.tmp/
+/dist/
+/SideSpan.exe
+/runtime/
+
+# .NET / Visual Studio / Rider
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+*.sln.docstates
+.idea/
+
+# macOS / Xcode / SwiftPM / CMake
+.DS_Store
+**/.build/
+**/build/
+DerivedData/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.app/
+*.dmg
+*.dSYM/
+
+# Editor
+.vscode/
+*.swp
+*~
