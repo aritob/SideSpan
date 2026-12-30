@@ -2,6 +2,7 @@
   <PropertyGroup>
     <SideSpanVersionFile>$([System.IO.Path]::Combine('$(MSBuildThisFileDirectory)', '..', '..', 'VERSION'))</SideSpanVersionFile>
     <SideSpanVersion>$([System.IO.File]::ReadAllText('$(SideSpanVersionFile)').Trim())</SideSpanVersion>
+    <SideSpanRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..'))</SideSpanRepoRoot>
     <Version>$(SideSpanVersion)</Version>
     <AssemblyVersion>$(SideSpanVersion).0</AssemblyVersion>
     <FileVersion>$(SideSpanVersion).0</FileVersion>
@@ -14,5 +15,9 @@
     <Company>SideSpan</Company>
     <Product>SideSpan</Product>
     <Copyright>GPL-3.0</Copyright>
+    <PathMap>$(SideSpanRepoRoot)=/sidespan,$(USERPROFILE)=/builder</PathMap>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
   </PropertyGroup>
 </Project>

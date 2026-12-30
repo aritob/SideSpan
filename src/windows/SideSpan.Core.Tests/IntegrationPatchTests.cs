@@ -11,9 +11,10 @@ namespace SideSpan.Core.Tests;
 public sealed class IntegrationPatchTests
 {
     [Fact]
-    public void SunshineOutputResolver_ParsesDeviceIdByGdiNameAndFallsBack()
+    public void SunshineOutputResolver_ParsesGuidStrictlyAndRejectsGdiFallback()
     {
         const string sampleLog = """
+            [2026-12-29 14:07:48.838]: Info: config: 'output_name' = {5eb52002-659f-5729-bdd8-9cdc4efd1bf5}
             [2026-12-29 14:07:48.838]: Info: Display device:
                 "device_id": "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}",
                 "display_name": "\\\\.\\DISPLAY19",
@@ -33,13 +34,35 @@ public sealed class IntegrationPatchTests
             Assert.True(SunshineOutputResolver.IsGuidDeviceId("{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}"));
             Assert.False(SunshineOutputResolver.IsGuidDeviceId(@"\\.\DISPLAY19"));
             Assert.Equal("{override}", SunshineOutputResolver.ResolveForActiveVirtualDisplay(vdd, tempLog, "{override}"));
-            Assert.Equal(@"\\.\DISPLAY19", SunshineOutputResolver.ResolveForActiveVirtualDisplay(vdd, sunshineLogPath: null));
+            // P0-01: Must return null instead of falling back to GDI name when log is absent.
+            Assert.Null(SunshineOutputResolver.ResolveForActiveVirtualDisplay(vdd, sunshineLogPath: null));
 
-            // Verify shared read succeeds even while another process holds the log open for writing (live Sunshine).
+            // Shared read succeeds even while another process holds the log open for writing.
             using (var writer = new FileStream(tempLog, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
             {
                 Assert.Equal("{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}", SunshineOutputResolver.ResolveForActiveVirtualDisplay(vdd, tempLog));
             }
+
+            // Incremental offset beyond stale log returns null (ignores stale GUID).
+            long offset = SunshineOutputResolver.GetCurrentFileLength(tempLog);
+            Assert.Null(SunshineOutputResolver.TryVerifyBoundGuidInLogSlice(tempLog, offset, @"\\.\DISPLAY19", "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}"));
+
+            // Configured output_name pointing to primary monitor MUST fail verification for DISPLAY19!
+            const string mismatchSlice = """
+                Info: config: 'output_name' = {b7c2e725-91c7-5461-bcd9-f9fa76829aaf}
+                "device_id": "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}",
+                "display_name": "\\\\.\\DISPLAY19",
+                """;
+            Assert.Null(SunshineOutputResolver.VerifyBoundGuidFromSliceText(mismatchSlice, @"\\.\DISPLAY19", "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}"));
+            Assert.Null(SunshineOutputResolver.VerifyBoundGuidFromSliceText(mismatchSlice, @"\\.\DISPLAY19", null));
+
+            // Matching slice passes.
+            Assert.Equal(
+                "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}",
+                SunshineOutputResolver.VerifyBoundGuidFromSliceText(sampleLog, @"\\.\DISPLAY19", "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}"));
+
+            // Truncated/rotated log resets offset safely to 0.
+            Assert.Equal(sampleLog, SunshineOutputResolver.ReadIncrementalSlice(tempLog, offset + 5000));
         }
         finally
         {

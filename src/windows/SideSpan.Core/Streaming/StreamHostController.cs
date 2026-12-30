@@ -12,6 +12,9 @@ public interface IStreamHostController : IDisposable
     int HttpsPort { get; }
     int WebUiPort { get; }
     string SunshineLogPath { get; }
+    long CurrentLaunchLogOffset { get; }
+    string? CurrentExePath { get; }
+    DateTimeOffset? CurrentStartTimeUtc { get; }
     event EventHandler<int?>? UnexpectedExit;
     Task EnsureStartedForPairingAsync(CancellationToken ct = default);
     Task EnsureStartedForActiveVddAsync(string? outputName, CancellationToken ct = default);
@@ -20,9 +23,11 @@ public interface IStreamHostController : IDisposable
 
 /// <summary>
 /// Manages the lifecycle of the isolated private Sunshine instance.
-/// Sets WorkingDirectory to sunshine.exe's folder (required for HLSL shader compilation),
-/// initializes DPAPI-backed credentials via POST /api/password (NEVER --creds),
-/// and raises UnexpectedExit immediately when Process.Exited fires unexpectedly.
+/// - Attaches spawned private sunshine.exe to a Windows Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, P1-08)
+/// - Snapshots log byte offset before each launch so output GUID verification reads ONLY this launch's log slice (P0-01)
+/// - Sets WorkingDirectory to sunshine.exe's folder (required for HLSL shader compilation)
+/// - Initializes DPAPI-backed credentials via POST /api/password (NEVER --creds)
+/// - Raises UnexpectedExit immediately when Process.Exited fires unexpectedly.
 /// </summary>
 public sealed class StreamHostController : IStreamHostController
 {
@@ -34,9 +39,13 @@ public sealed class StreamHostController : IStreamHostController
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
     private Process? _process;
+    private ProcessJobObject? _jobObject;
     private bool _stoppingIntentionally;
     private bool _startedWithoutVdd;
     private string? _activeOutputName;
+    private long _currentLaunchLogOffset;
+    private string? _currentExePath;
+    private DateTimeOffset? _currentStartTimeUtc;
     private bool _disposed;
     private string? _detectedEncoderCache;
     private bool _encoderDetectionAttempted;
@@ -62,6 +71,9 @@ public sealed class StreamHostController : IStreamHostController
     public int HttpsPort => SunshineConfigBuilder.GetHttpsPort(_settings.BasePort);
     public int WebUiPort => SunshineConfigBuilder.GetWebUiPort(_settings.BasePort);
     public string SunshineLogPath => _paths.SunshineLogPath;
+    public long CurrentLaunchLogOffset => Interlocked.Read(ref _currentLaunchLogOffset);
+    public string? CurrentExePath => _currentExePath;
+    public DateTimeOffset? CurrentStartTimeUtc => _currentStartTimeUtc;
 
     public event EventHandler<int?>? UnexpectedExit;
 
@@ -93,18 +105,18 @@ public sealed class StreamHostController : IStreamHostController
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            bool needRestart = IsRunning && (_startedWithoutVdd ||
-                (!string.IsNullOrWhiteSpace(outputName) && !string.Equals(_activeOutputName, outputName, StringComparison.OrdinalIgnoreCase)));
+            bool outputChanged = !string.Equals(_activeOutputName ?? "", outputName ?? "", StringComparison.OrdinalIgnoreCase);
+            bool needRestart = IsRunning && (_startedWithoutVdd || outputChanged);
 
             if (needRestart)
             {
-                _logger?.Info("StreamHost", $"Restarting private Sunshine to bind active VDD (prevWithoutVdd={_startedWithoutVdd}, prevOut={_activeOutputName}, newOut={outputName}).");
+                _logger?.Info("StreamHost", $"Restarting private Sunshine to bind active VDD (prevWithoutVdd={_startedWithoutVdd}, prevOut={_activeOutputName ?? "none"}, newOut={outputName ?? "none"}).");
                 await StopProcessLockedAsync(graceful: false, ct);
             }
 
             if (IsRunning)
             {
-                _logger?.Debug("StreamHost", $"Private Sunshine already running for active VDD (pid={_process!.Id}, output={_activeOutputName}).");
+                _logger?.Debug("StreamHost", $"Private Sunshine already running for active VDD (pid={_process!.Id}, output={_activeOutputName ?? "none"}).");
                 return;
             }
 
@@ -120,24 +132,31 @@ public sealed class StreamHostController : IStreamHostController
     {
         string exePath = SunshineExecutableLocator.FindExecutable(_explicitExePath)
             ?? throw new FileNotFoundException("Could not locate sunshine.exe. Bundle it under runtime\\sunshine\\ or install Sunshine.");
+        string fullExePath = Path.GetFullPath(exePath);
 
         string? preferredEncoder = _settings.Encoder;
         if (hasActiveVdd && string.IsNullOrWhiteSpace(preferredEncoder))
-            preferredEncoder = DetectPreferredEncoderOnce(exePath);
+            preferredEncoder = DetectPreferredEncoderOnce(fullExePath);
 
         var effectiveSettings = _settings with
         {
-            OutputName = string.IsNullOrWhiteSpace(outputName) ? _settings.OutputName : outputName,
+            OutputName = string.IsNullOrWhiteSpace(outputName) ? null : outputName.Trim(),
             Encoder = preferredEncoder
         };
         SunshineConfigBuilder.WriteIsolatedConfigFiles(_paths, effectiveSettings);
 
         var creds = _credentialStore.GetOrCreate();
-        string workDir = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory;
+        string workDir = Path.GetDirectoryName(fullExePath) ?? AppContext.BaseDirectory;
+
+        // P0-01: Rotate prior sunshine-private.log so this launch starts cleanly from byte 0.
+        // Sunshine truncates & rewrites its log on startup, so byte-offset comparison alone can miss
+        // lines 24-34 if the new log grows past the previous file's length.
+        long preLaunchOffset = PrepareFreshLaunchLog(_paths.SunshineLogPath);
+        Interlocked.Exchange(ref _currentLaunchLogOffset, preLaunchOffset);
 
         var psi = new ProcessStartInfo
         {
-            FileName = exePath,
+            FileName = fullExePath,
             Arguments = $"\"{_paths.SunshineConfigPath}\"",
             WorkingDirectory = workDir,
             UseShellExecute = false,
@@ -153,10 +172,19 @@ public sealed class StreamHostController : IStreamHostController
         if (!proc.Start())
             throw new InvalidOperationException("Failed to start private Sunshine process.");
 
+        // P1-08: Assign to kill-on-close Job Object immediately after spawn.
+        TryAttachToJobObject(proc);
+
+        DateTimeOffset startUtc;
+        try { startUtc = new DateTimeOffset(proc.StartTime.ToUniversalTime(), TimeSpan.Zero); }
+        catch { startUtc = DateTimeOffset.UtcNow; }
+
         _process = proc;
         _startedWithoutVdd = !hasActiveVdd;
         _activeOutputName = effectiveSettings.OutputName;
-        _logger?.Info("StreamHost", $"Started private Sunshine pid={proc.Id} basePort={BasePort} webUi={WebUiPort} addrFamily={effectiveSettings.AddressFamily} hasActiveVdd={hasActiveVdd} output={_activeOutputName ?? "auto"}");
+        _currentExePath = fullExePath;
+        _currentStartTimeUtc = startUtc;
+        _logger?.Info("StreamHost", $"Started private Sunshine pid={proc.Id} basePort={BasePort} webUi={WebUiPort} addrFamily={effectiveSettings.AddressFamily} hasActiveVdd={hasActiveVdd} output={_activeOutputName ?? "discover"} logOffset={preLaunchOffset}");
 
         using var api = new SunshineApiClient(WebUiPort, useHttps: true, _logger);
         bool apiReady = await WaitForApiAsync(api, TimeSpan.FromSeconds(12), ct);
@@ -169,7 +197,6 @@ public sealed class StreamHostController : IStreamHostController
         var authProbe = await api.ProbeAuthAsync(creds, ct);
         if (authProbe.StatusCode == 307 || authProbe.StatusCode == 302 || authProbe.ErrorKind == SunshineApiErrorKind.Unauthorized)
         {
-            // Fresh Sunshine returns 307 -> /welcome (or 401) before admin credentials are initialized.
             var initRes = await api.InitializePasswordAsync(creds, ct);
             if (!initRes.Success)
             {
@@ -177,7 +204,6 @@ public sealed class StreamHostController : IStreamHostController
                 throw new InvalidOperationException($"POST /api/password failed (status={initRes.StatusCode}, kind={initRes.ErrorKind}).");
             }
 
-            // Re-probe to confirm credentials actually authenticate (expect 200 OK)
             var verify = await api.ProbeAuthAsync(creds, ct);
             if (!verify.Success)
             {
@@ -189,6 +215,51 @@ public sealed class StreamHostController : IStreamHostController
         {
             await StopProcessLockedAsync(graceful: false, CancellationToken.None);
             throw new InvalidOperationException($"Private Sunshine auth probe failed (status={authProbe.StatusCode}, kind={authProbe.ErrorKind}).");
+        }
+    }
+
+    private long PrepareFreshLaunchLog(string logPath)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(logPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            if (File.Exists(logPath))
+            {
+                string prevPath = Path.Combine(Path.GetDirectoryName(logPath)!, "sunshine-private.prev.log");
+                File.Move(logPath, prevPath, overwrite: true);
+            }
+            return 0;
+        }
+        catch (IOException ex)
+        {
+            _logger?.Warn("StreamHost", $"Could not rotate previous Sunshine log before launch ({ex.Message}); attempting truncate.");
+            try
+            {
+                using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                fs.SetLength(0);
+                return 0;
+            }
+            catch (IOException)
+            {
+                return SunshineOutputResolver.GetCurrentFileLength(logPath);
+            }
+        }
+    }
+
+    private void TryAttachToJobObject(Process proc)
+    {
+        try
+        {
+            _jobObject ??= new ProcessJobObject();
+            if (!_jobObject.TryAssignProcess(proc, out int err))
+                _logger?.Warn("StreamHost", $"AssignProcessToJobObject failed (Win32={err}); falling back to recovery marker PID guard.");
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn("StreamHost", $"Job Object initialization skipped: {ex.Message}; falling back to recovery marker PID guard.");
         }
     }
 
@@ -247,6 +318,9 @@ public sealed class StreamHostController : IStreamHostController
             proc.Exited -= OnProcessExited;
             proc.Dispose();
             _process = null;
+            _activeOutputName = null;
+            _currentExePath = null;
+            _currentStartTimeUtc = null;
             _stoppingIntentionally = false;
         }
     }
@@ -317,6 +391,8 @@ public sealed class StreamHostController : IStreamHostController
             return;
         _disposed = true;
         try { StopAsync(graceful: false).GetAwaiter().GetResult(); } catch { }
+        _jobObject?.Dispose();
+        _jobObject = null;
         _lifecycleLock.Dispose();
     }
 }

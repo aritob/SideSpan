@@ -12,11 +12,14 @@ public enum LogLevel
 }
 
 /// <summary>
-/// Redacts secrets (passwords, PINs, auth headers, private keys, certificates) before writing or exporting logs.
+/// Redacts secrets (passwords, PINs, auth headers, private keys, certificates, JSON/query tokens)
+/// before writing or exporting logs. Rules are aligned with macOS DiagnosticLogger.swift (B1).
 /// </summary>
 public static partial class LogRedactor
 {
     private const string Redacted = "[REDACTED]";
+    private const string JsonSecretKeys = "password|newPassword|confirmNewPassword|currentPassword|pass|pin|riKey|aesKey|salt|clientSecret|clientSignature|serverSignature|cakey|privateKey|private_key|api_key|apiKey|secret|token|authorization|pairing_id";
+    private const string KvSecretKeys = "password|newPassword|confirmNewPassword|currentPassword|pass|pin|riKey|aesKey|salt|clientSecret|clientSignature|serverSignature|cakey|privateKey|private_key|api_key|apiKey|secret|token|pairing_id";
 
     public static string Redact(string input)
     {
@@ -26,20 +29,28 @@ public static partial class LogRedactor
         string output = PemBlockRegex().Replace(input, "[REDACTED_PEM_BLOCK]");
         output = AuthHeaderRegex().Replace(output, "$1" + Redacted);
         output = JsonSecretRegex().Replace(output, "$1\"" + Redacted + "\"");
+        output = QuotedKeyValueDoubleRegex().Replace(output, "$1\"" + Redacted + "\"");
+        output = QuotedKeyValueSingleRegex().Replace(output, "$1'" + Redacted + "'");
         output = KeyValueSecretRegex().Replace(output, "$1" + Redacted);
         return output;
     }
 
-    [GeneratedRegex(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PemBlockRegex();
 
     [GeneratedRegex(@"(Authorization\s*:\s*(?:Basic|Bearer)\s+)[^\r\n]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AuthHeaderRegex();
 
-    [GeneratedRegex(@"(""(?:password|newPassword|confirmNewPassword|currentPassword|pin|cakey|privateKey|secret|token)""\s*:\s*)""(?:\\.|[^""\\])*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(""(?:" + JsonSecretKeys + @")""\s*:\s*)""(?:\\.|[^""\\])*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex JsonSecretRegex();
 
-    [GeneratedRegex(@"\b((?:password|newPassword|confirmNewPassword|currentPassword|pin|cakey|private_?key|api_?key|token)\s*[=:]\s*)[^\s&,;""']+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\b((?:" + KvSecretKeys + @")\s*[=:]\s*)""(?:\\.|[^""\\])*""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex QuotedKeyValueDoubleRegex();
+
+    [GeneratedRegex(@"\b((?:" + KvSecretKeys + @")\s*[=:]\s*)'(?:\\.|[^'\\])*'", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex QuotedKeyValueSingleRegex();
+
+    [GeneratedRegex(@"\b((?:" + KvSecretKeys + @")\s*[=:]\s*)[^\s&,;""']+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex KeyValueSecretRegex();
 }
 
@@ -137,7 +148,6 @@ public sealed class DiagnosticLogger : IDisposable
         if (info.Length < _maxFileBytes)
             return;
 
-        // Shift older logs: .4 -> .5, ..., .1 -> .2, current -> .1
         for (int i = _maxRetainedFiles - 1; i >= 1; i--)
         {
             string src = $"{CurrentLogPath}.{i}";
@@ -146,17 +156,14 @@ public sealed class DiagnosticLogger : IDisposable
                 File.Move(src, dst, overwrite: true);
         }
 
-        string oldest = $"{CurrentLogPath}.{_maxRetainedFiles}";
         if (_maxRetainedFiles == 1)
             File.Delete(CurrentLogPath);
         else
             File.Move(CurrentLogPath, $"{CurrentLogPath}.1", overwrite: true);
 
-        // Trim any stray beyond retention count
         string excess = $"{CurrentLogPath}.{_maxRetainedFiles + 1}";
         if (File.Exists(excess))
             File.Delete(excess);
-        _ = oldest;
     }
 
     private IEnumerable<string> GetLogFilesOrderedOldestFirst()

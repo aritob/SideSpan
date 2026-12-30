@@ -58,13 +58,16 @@ if ($RemoteHash -ne $LocalHash) {
     throw "DMG SHA-256 mismatch between Mac and Windows!"
 }
 
-# Update dist\SHA256SUMS.txt cleanly
+# Update dist\SHA256SUMS.txt cleanly (C4: keep ONLY current version artifacts, never merge stale versions)
 $SumsPath = Join-Path $DistDir "SHA256SUMS.txt"
 $Existing = @{}
 if (Test-Path $SumsPath) {
     Get-Content $SumsPath | ForEach-Object {
         if ($_ -match '^([0-9A-Fa-f]{64})\s+(.+)$') {
-            $Existing[$matches[2].Trim()] = $matches[1].ToLowerInvariant()
+            $entryName = $matches[2].Trim()
+            if ($entryName -like "*$Version*") {
+                $Existing[$entryName] = $matches[1].ToLowerInvariant()
+            }
         }
     }
 }

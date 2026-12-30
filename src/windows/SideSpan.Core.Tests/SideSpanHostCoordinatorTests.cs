@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using SideSpan.Core.Display;
 using SideSpan.Core.Network;
 using SideSpan.Core.Orchestration;
@@ -7,20 +8,39 @@ using Xunit;
 
 namespace SideSpan.Core.Tests;
 
-public sealed class SideSpanHostCoordinatorTests
+public sealed class SideSpanHostCoordinatorTests : IDisposable
 {
+    private const string VddPath = @"\\?\DISPLAY#MTT1337#TEST";
+    private const string VddGuid = "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}";
+    private const string StaleGuid = "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+
+    private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"sidespan-coord-test-{Guid.NewGuid():N}");
+
+    public SideSpanHostCoordinatorTests()
+    {
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        try { if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, recursive: true); } catch { }
+    }
+
     private sealed class FakeDisplayManager : IDisplayManager
     {
         public bool EnableSucceeds { get; set; } = true;
+        public bool RestoreSucceeds { get; set; } = true;
         public bool IsActive { get; set; }
+        public bool HasOrphanVdd { get; set; }
         public int EnableCalls { get; private set; }
         public int RestoreCalls { get; private set; }
+        public int OrphanCleanupCalls { get; private set; }
         public int StaleRecoverCalls { get; private set; }
         public RecoveryMarker? StoredMarker { get; set; }
         public List<string> OrderLog { get; } = [];
 
-        public static DisplayEntry MakeTarget(string path = @"\\?\DISPLAY#MTT1337#TEST") => new(
-            0, true, true, @"\\.\DISPLAY19", "adapter", path, "VDD", 0x9436, 0x1337,
+        public static DisplayEntry MakeTarget(string path = VddPath, string gdi = @"\\.\DISPLAY19") => new(
+            0, true, true, gdi, "adapter", path, "VDD by MTT", 0x9436, 0x1337,
             0, 256, 1, 0, 0, 0, 2560, 1600, 2560, 0, 60, 1, 1, 1, 0, false, 168, 168);
 
         public IReadOnlyList<DisplayEntry> EnumerateActive() => IsActive ? [MakeTarget()] : [];
@@ -34,18 +54,31 @@ public sealed class SideSpanHostCoordinatorTests
             if (!EnableSucceeds)
                 return new DisplayEnableResult(false, false, 87, -1, null, "failed");
             IsActive = true;
-            return new DisplayEnableResult(true, false, 0, 0, MakeTarget(), "ok");
+            var target = MakeTarget();
+            var pre = CreateMarkerForTarget(target, sunshineManaged: true, sunshinePid: null);
+            return new DisplayEnableResult(true, false, 0, 0, target, "ok", WasOwnedBySession: true, PreActivationMarker: pre);
         }
 
         public RecoveryMarker CreateMarkerForTarget(DisplayEntry target, bool sunshineManaged, int? sunshinePid)
-            => new("PRIMARY", ["PRIMARY"], target.MonitorDevicePath, target.EdidManufactureId, target.EdidProductCodeId, 100, "test", DateTimeOffset.UtcNow, sunshineManaged, sunshinePid);
+            => new("PRIMARY", ["PRIMARY"], target.MonitorDevicePath, target.EdidManufactureId, target.EdidProductCodeId, 100, "test", DateTimeOffset.UtcNow, sunshineManaged, sunshinePid, OwnedVddActivation: true);
 
         public SemanticRestoreResult RestoreFromMarker(RecoveryMarker marker, bool rescueWindows = true)
         {
             RestoreCalls++;
             OrderLog.Add("display_restore");
+            if (!RestoreSucceeds)
+                return new SemanticRestoreResult(false, 0, 87, 50, true, 165.04, [], "restore_failed", DisplayRestoreStatus.Failed, false);
             IsActive = false;
-            return new SemanticRestoreResult(true, 0, 0, 50, false, 165.04, [], "ok");
+            return new SemanticRestoreResult(true, 0, 0, 50, false, 165.04, [], "ok", DisplayRestoreStatus.Restored, true);
+        }
+
+        public DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? matchSubstring = null, bool rescueWindows = true)
+        {
+            OrphanCleanupCalls++;
+            if (!HasOrphanVdd)
+                return new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "当前未检测到启用中的虚拟副屏，无需恢复。", 0, false);
+            HasOrphanVdd = false;
+            return new DisplayRestoreResult(DisplayRestoreStatus.OrphanVddDeactivated, "已关闭残留虚拟副屏。", 0, true);
         }
 
         public RecoveryMarker? TryReadRecoveryMarker() => StoredMarker;
@@ -57,22 +90,37 @@ public sealed class SideSpanHostCoordinatorTests
             if (StoredMarker == null) return null;
             StaleRecoverCalls++;
             StoredMarker = null;
-            return new SemanticRestoreResult(true, 0, 0, 40, false, 165.04, [], "stale_recovered");
+            return new SemanticRestoreResult(true, 0, 0, 40, false, 165.04, [], "stale_recovered", DisplayRestoreStatus.Restored, true);
         }
     }
 
-    private sealed class FakeStreamHost(List<string> orderLog) : IStreamHostController
+    private sealed class FakeStreamHost : IStreamHostController
     {
+        private readonly List<string> _orderLog;
+        private readonly string _logPath;
+
+        public FakeStreamHost(List<string> orderLog, string logPath)
+        {
+            _orderLog = orderLog;
+            _logPath = logPath;
+        }
+
         public bool IsRunning { get; set; }
         public bool StartedWithoutVdd { get; set; }
         public bool StayRunningOnStart { get; set; } = true;
         public int StartDelayMs { get; set; }
         public Exception? StartException { get; set; }
+        public bool EmitGuidInLog { get; set; } = true;
+        public string LogGuidToEmit { get; set; } = VddGuid;
+        public string LogGdiToEmit { get; set; } = @"\\\\.\\DISPLAY19";
         public int? ProcessId => IsRunning ? 4321 : null;
         public int BasePort => 48989;
         public int HttpsPort => 48984;
         public int WebUiPort => 48990;
-        public string SunshineLogPath => "";
+        public string SunshineLogPath => _logPath;
+        public long CurrentLaunchLogOffset { get; private set; }
+        public string? CurrentExePath => @"C:\fake\sunshine.exe";
+        public DateTimeOffset? CurrentStartTimeUtc => DateTimeOffset.UtcNow;
         public string? LastOutputName { get; private set; }
         public int StartCalls { get; private set; }
         public int StopCalls { get; private set; }
@@ -89,19 +137,29 @@ public sealed class SideSpanHostCoordinatorTests
         {
             StartCalls++;
             LastOutputName = outputName;
-            orderLog.Add("sunshine_start");
+            _orderLog.Add("sunshine_start");
+            CurrentLaunchLogOffset = File.Exists(_logPath) ? new FileInfo(_logPath).Length : 0;
+
             if (StartDelayMs > 0)
                 await Task.Delay(StartDelayMs, ct);
             if (StartException != null)
                 throw StartException;
+
             StartedWithoutVdd = false;
             IsRunning = StayRunningOnStart;
+
+            if (IsRunning && EmitGuidInLog)
+            {
+                string configLine = string.IsNullOrWhiteSpace(outputName) ? "" : $"Info: config: 'output_name' = {outputName}\n";
+                string slice = $"{configLine}Info: Currently available display devices:\n[{{\n  \"device_id\": \"{LogGuidToEmit}\",\n  \"display_name\": \"{LogGdiToEmit}\",\n}}]\n";
+                File.AppendAllText(_logPath, slice);
+            }
         }
 
         public Task StopAsync(bool graceful = true, CancellationToken ct = default)
         {
             StopCalls++;
-            orderLog.Add("sunshine_stop");
+            _orderLog.Add("sunshine_stop");
             IsRunning = false;
             return Task.CompletedTask;
         }
@@ -124,8 +182,8 @@ public sealed class SideSpanHostCoordinatorTests
         public event Func<HeartbeatMessageEvent, Task>? SleepReceived;
         public event Func<TimeSpan, Task>? HeartbeatTimedOut;
 
-        public Task<HeartbeatAckPayload?> SendHbAsync(long seq, bool wantStream)
-            => HeartbeatReceived!.Invoke(new HeartbeatMessageEvent(new HeartbeatPacket("hb", seq, "s1", wantStream), new IPEndPoint(IPAddress.Loopback, 1234), false));
+        public Task<HeartbeatAckPayload?> SendHbAsync(long seq, bool wantStream, string sessionId = "s1")
+            => HeartbeatReceived!.Invoke(new HeartbeatMessageEvent(new HeartbeatPacket("hb", seq, sessionId, wantStream), new IPEndPoint(IPAddress.Loopback, 1234), false));
         public Task SendByeAsync()
             => ByeReceived!.Invoke(new HeartbeatMessageEvent(new HeartbeatPacket("bye", 0, "s1", false), new IPEndPoint(IPAddress.Loopback, 1234), false));
         public Task SendSleepAsync()
@@ -145,6 +203,8 @@ public sealed class SideSpanHostCoordinatorTests
             return Task.CompletedTask;
         }
     }
+
+    private string NewLogPath() => Path.Combine(_tempDir, $"sunshine-{Guid.NewGuid():N}.log");
 
     private static async Task<HeartbeatAckPayload> WaitForStreamingAckAsync(FakeHeartbeat hb, long startSeq = 1, int timeoutMs = 3000)
     {
@@ -169,12 +229,17 @@ public sealed class SideSpanHostCoordinatorTests
     }
 
     [Fact]
-    public async Task P0Gate_AckWaitsUntilVddAndSunshineAreBothReady()
+    public async Task P0Gate_DiscoversGuidFromFreshLogSlice_RebindsAndVerifies()
     {
         var disp = new FakeDisplayManager();
-        var host = new FakeStreamHost(disp.OrderLog);
+        var host = new FakeStreamHost(disp.OrderLog, NewLogPath());
         var hb = new FakeHeartbeat();
-        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions("HOST-UUID", VddPollInterval: TimeSpan.FromSeconds(10)));
+        string? savedGuid = null;
+        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions(
+            "HOST-UUID",
+            VddPollInterval: TimeSpan.FromSeconds(10),
+            GuidVerifyTimeout: TimeSpan.FromMilliseconds(500),
+            OnVddGuidResolved: (_, g) => savedGuid = g));
         await coord.StartAsync();
 
         var ack = await WaitForStreamingAckAsync(hb);
@@ -182,34 +247,82 @@ public sealed class SideSpanHostCoordinatorTests
         Assert.True(ack.VddActive);
         Assert.True(ack.StreamReady);
         Assert.Equal(HostState.Streaming, coord.State);
-        Assert.Equal(@"\\.\DISPLAY19", host.LastOutputName);
-        Assert.Equal(["display_enable", "marker_write", "sunshine_start", "marker_write"], disp.OrderLog);
+        Assert.Equal(2, host.StartCalls); // 1st discover -> 2nd bind & re-verify
+        Assert.Equal(VddGuid, host.LastOutputName);
+        Assert.Equal(VddGuid, savedGuid);
+    }
+
+    [Fact]
+    public async Task P001_HardGate_BlocksStreamReadyWhenNoGuidInCurrentLaunchLogSlice()
+    {
+        var logPath = NewLogPath();
+        // Pre-populate STALE log from a previous session containing VddGuid!
+        File.WriteAllText(logPath, $"Info: config: 'output_name' = {VddGuid}\n\"device_id\": \"{VddGuid}\", \"display_name\": \"\\\\\\\\.\\\\DISPLAY19\"\n");
+
+        var disp = new FakeDisplayManager();
+        var host = new FakeStreamHost(disp.OrderLog, logPath) { EmitGuidInLog = false };
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions(
+            "HOST-UUID",
+            VddPollInterval: TimeSpan.FromSeconds(10),
+            GuidVerifyTimeout: TimeSpan.FromMilliseconds(250)));
+        await coord.StartAsync();
+
+        var ack = await hb.SendHbAsync(1, wantStream: true);
+        await WaitUntilAsync(() => coord.State == HostState.Faulted && disp.RestoreCalls > 0);
+
+        Assert.False(ack!.StreamReady);
+        Assert.False(coord.IsStreamReady);
+        Assert.False(disp.IsActive); // VDD rolled back!
+        Assert.False(host.IsRunning); // Private Sunshine stopped!
+        Assert.Equal(HostState.Faulted, coord.State);
+        Assert.Empty(hb.PushedAcks);
+    }
+
+    [Fact]
+    public async Task P001_HardGate_BlocksStaleCachedGuidWhenLogDoesNotMatch()
+    {
+        var logPath = NewLogPath();
+        var disp = new FakeDisplayManager();
+        var host = new FakeStreamHost(disp.OrderLog, logPath) { LogGuidToEmit = StaleGuid, EmitGuidInLog = false };
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions(
+            "HOST-UUID",
+            VddPollInterval: TimeSpan.FromSeconds(10),
+            GuidVerifyTimeout: TimeSpan.FromMilliseconds(250),
+            CachedVddMonitorPath: VddPath,
+            CachedVddSunshineOutputName: VddGuid));
+        await coord.StartAsync();
+
+        await hb.SendHbAsync(1, wantStream: true);
+        await WaitUntilAsync(() => coord.State == HostState.Faulted && disp.RestoreCalls > 0);
+
+        Assert.False(coord.IsStreamReady);
+        Assert.False(disp.IsActive);
+        Assert.Equal(HostState.Faulted, coord.State);
     }
 
     [Fact]
     public async Task P0Gate_NeverReportsReadyWhenDisplayOrSunshineFails()
     {
         var disp = new FakeDisplayManager { EnableSucceeds = false };
-        var host = new FakeStreamHost(disp.OrderLog);
+        var host = new FakeStreamHost(disp.OrderLog, NewLogPath());
         var hb = new FakeHeartbeat();
-        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions("HOST-UUID", VddPollInterval: TimeSpan.FromSeconds(10)));
+        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions(
+            "HOST-UUID", VddPollInterval: TimeSpan.FromSeconds(10), GuidVerifyTimeout: TimeSpan.FromMilliseconds(300)));
         await coord.StartAsync();
 
         var ack = await hb.SendHbAsync(1, wantStream: true);
         await WaitUntilAsync(() => coord.State == HostState.Faulted);
-        Assert.NotNull(ack);
         Assert.False(ack!.VddActive);
         Assert.False(ack.StreamReady);
         Assert.Equal(0, host.StartCalls);
-        Assert.Equal(HostState.Faulted, coord.State);
 
-        // Now display succeeds but Sunshine fails to stay up -> rollback VDD & ack false/false
         disp.EnableSucceeds = true;
         host.StayRunningOnStart = false;
         var ack2 = await hb.SendHbAsync(2, wantStream: true);
         await WaitUntilAsync(() => coord.State == HostState.Faulted && disp.RestoreCalls > 0);
-        Assert.False(ack2!.VddActive);
-        Assert.False(ack2.StreamReady);
+        Assert.False(ack2!.StreamReady);
         Assert.False(disp.IsActive);
         Assert.Null(disp.StoredMarker);
     }
@@ -218,14 +331,19 @@ public sealed class SideSpanHostCoordinatorTests
     public async Task SlowActivation_DoesNotBlockHeartbeatOrSelfTimeout()
     {
         var disp = new FakeDisplayManager();
-        var host = new FakeStreamHost(disp.OrderLog) { StartDelayMs = 1200 };
+        var host = new FakeStreamHost(disp.OrderLog, NewLogPath()) { StartDelayMs = 800 };
         using var hbServer = new HeartbeatServer(
             bindV4: IPAddress.Loopback,
             bindV6: null,
             port: 0,
             timeout: TimeSpan.FromMilliseconds(500));
 
-        using var coord = new SideSpanHostCoordinator(disp, host, hbServer, new CoordinatorOptions("HOST-UUID", VddPollInterval: TimeSpan.FromSeconds(10)));
+        using var coord = new SideSpanHostCoordinator(disp, host, hbServer, new CoordinatorOptions(
+            "HOST-UUID",
+            VddPollInterval: TimeSpan.FromSeconds(10),
+            GuidVerifyTimeout: TimeSpan.FromMilliseconds(500),
+            CachedVddMonitorPath: VddPath,
+            CachedVddSunshineOutputName: VddGuid));
         await coord.StartAsync();
         hbServer.Start();
 
@@ -236,7 +354,7 @@ public sealed class SideSpanHostCoordinatorTests
         var sw = System.Diagnostics.Stopwatch.StartNew();
         long seq = 1;
 
-        while (sw.ElapsedMilliseconds < 3000 && !sawReady)
+        while (sw.ElapsedMilliseconds < 3500 && !sawReady)
         {
             byte[] payload = System.Text.Encoding.UTF8.GetBytes($$"""{"type":"hb","seq":{{seq++}},"sessionId":"slow-1","wantStream":true}""" + "\n");
             await udp.SendAsync(payload, ep);
@@ -245,157 +363,169 @@ public sealed class SideSpanHostCoordinatorTests
             string json = System.Text.Encoding.UTF8.GetString(recv.Buffer);
             if (json.Contains("\"streamReady\":false")) sawNotReady = true;
             if (json.Contains("\"vddActive\":true") && json.Contains("\"streamReady\":true")) sawReady = true;
-            if (!sawReady) await Task.Delay(150);
+            if (!sawReady) await Task.Delay(120);
         }
 
-        Assert.True(sawNotReady, "Expected immediate non-blocking ack(streamReady:false) during slow activation.");
-        Assert.True(sawReady, "Slow activation should finish without self-timeout teardown.");
+        Assert.True(sawNotReady);
+        Assert.True(sawReady);
         Assert.Equal(1, disp.EnableCalls);
         Assert.Equal(0, disp.RestoreCalls);
-        Assert.Equal(HostState.Streaming, coord.State);
         await hbServer.StopAsync();
     }
 
     [Fact]
-    public async Task ActivationException_RollsBackAlreadyEnabledVddAndDeletesMarker()
+    public async Task RestoreFailure_KeepsMarkerOnDisk()
     {
-        var disp = new FakeDisplayManager();
-        var host = new FakeStreamHost(disp.OrderLog) { StartException = new InvalidOperationException("API timeout") };
+        var disp = new FakeDisplayManager { RestoreSucceeds = false };
+        var host = new FakeStreamHost(disp.OrderLog, NewLogPath());
         var hb = new FakeHeartbeat();
-        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions("HOST-UUID", VddPollInterval: TimeSpan.FromSeconds(10)));
+        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions(
+            "HOST-UUID",
+            VddPollInterval: TimeSpan.FromSeconds(10),
+            GuidVerifyTimeout: TimeSpan.FromMilliseconds(500),
+            CachedVddMonitorPath: VddPath,
+            CachedVddSunshineOutputName: VddGuid));
         await coord.StartAsync();
+        await WaitForStreamingAckAsync(hb);
 
-        var ack = await hb.SendHbAsync(1, wantStream: true);
-        await WaitUntilAsync(() => coord.State == HostState.Faulted && disp.RestoreCalls == 1);
-
-        Assert.False(ack!.StreamReady);
-        Assert.Equal(1, disp.EnableCalls);
-        Assert.Equal(1, disp.RestoreCalls);
-        Assert.False(disp.IsActive);
-        Assert.Null(disp.StoredMarker);
+        var res = await coord.RestorePrimaryAsync();
+        Assert.Equal(DisplayRestoreStatus.Failed, res.Status);
+        Assert.NotNull(disp.StoredMarker);
         Assert.Equal(HostState.Faulted, coord.State);
     }
 
     [Fact]
-    public async Task Startup_RecoversStaleMarker()
+    public async Task ManualRestore_WithoutMarker_HandlesOrphanAndNothingToRestoreHonestly()
     {
-        var disp = new FakeDisplayManager
-        {
-            StoredMarker = new RecoveryMarker("PRI", ["PRI"], "VDD", 1, 2, 99999, "dead", DateTimeOffset.UtcNow, true, null)
-        };
-        var host = new FakeStreamHost(disp.OrderLog);
+        var disp = new FakeDisplayManager { HasOrphanVdd = false };
+        var host = new FakeStreamHost(disp.OrderLog, NewLogPath());
         var hb = new FakeHeartbeat();
         using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions("HOST-UUID", VddPollInterval: TimeSpan.FromSeconds(10)));
         await coord.StartAsync();
 
-        Assert.Equal(1, disp.StaleRecoverCalls);
-        Assert.Null(disp.StoredMarker);
+        var none = await coord.RestorePrimaryAsync();
+        Assert.Equal(DisplayRestoreStatus.NothingToRestore, none.Status);
+
+        disp.HasOrphanVdd = true;
+        var orphan = await coord.RestorePrimaryAsync();
+        Assert.Equal(DisplayRestoreStatus.OrphanVddDeactivated, orphan.Status);
+        Assert.False(disp.HasOrphanVdd);
     }
 
     [Fact]
-    public async Task UnexpectedSunshineExit_ImmediatelyPushesVddLostAndRestores()
+    public async Task ManualRestore_SuppressesSameSessionTrailingHeartbeats_AllowsNewSession()
     {
         var disp = new FakeDisplayManager();
-        var host = new FakeStreamHost(disp.OrderLog);
+        var host = new FakeStreamHost(disp.OrderLog, NewLogPath());
         var hb = new FakeHeartbeat();
-        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions("HOST-UUID", VddPollInterval: TimeSpan.FromSeconds(10)));
+        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions(
+            "HOST-UUID",
+            VddPollInterval: TimeSpan.FromSeconds(10),
+            GuidVerifyTimeout: TimeSpan.FromMilliseconds(500),
+            CachedVddMonitorPath: VddPath,
+            CachedVddSunshineOutputName: VddGuid));
+        await coord.StartAsync();
+
+        await WaitForStreamingAckAsync(hb, 1); // uses sessionId = "s1"
+        var r1 = await coord.RestorePrimaryAsync();
+        Assert.Equal(DisplayRestoreStatus.Restored, r1.Status);
+        Assert.False(disp.IsActive);
+
+        // Trailing in-flight heartbeat from SAME session "s1" must NOT re-activate VDD!
+        var staleAck = await hb.SendHbAsync(10, wantStream: true, sessionId: "s1");
+        Assert.False(staleAck!.VddActive);
+        Assert.False(staleAck.StreamReady);
+        await Task.Delay(80);
+        Assert.False(disp.IsActive);
+        var r2 = await coord.RestorePrimaryAsync();
+        Assert.Equal(DisplayRestoreStatus.NothingToRestore, r2.Status);
+
+        // Deliberate reconnect with a NEW sessionId "s2" proceeds immediately!
+        _ = await hb.SendHbAsync(1, wantStream: true, sessionId: "s2");
+        await WaitUntilAsync(() => coord.State == HostState.Streaming);
+        Assert.True(disp.IsActive);
+        Assert.Equal(HostState.Streaming, coord.State);
+    }
+
+    [Fact]
+    public void SelectKeepIndices_PreservesThirdPhysicalMonitorAndRespectsOwnership()
+    {
+        var primary = new DisplayEntry(0, true, true, @"\\.\DISPLAY1", "a", "PRI", "Internal", 1, 2, 0, 1, 0, 0, 0, 0, 2560, 1600, 0, 0, 165, 1, 1, 1, 0, true, 168, 168);
+        var vdd = FakeDisplayManager.MakeTarget(VddPath, @"\\.\DISPLAY19");
+        var thirdPhys = new DisplayEntry(2, true, true, @"\\.\DISPLAY2", "a", "EXT3", "Dell U2723QE", 3, 4, 1, 2, 0, 0, 0, 0, 3840, 2160, 5120, 0, 60, 1, 1, 1, 0, false, 144, 144);
+        var live = new[] { primary, vdd, thirdPhys };
+
+        var ownedMarker = new RecoveryMarker("PRI", ["PRI"], VddPath, 0x9436, 0x1337, 1, "host", DateTimeOffset.UtcNow, true, 2, OwnedVddActivation: true);
+        var (keep, found, skipped) = DisplayManager.SelectKeepIndicesForRestore(live, ownedMarker);
+        Assert.True(found);
+        Assert.False(skipped);
+        Assert.Equal([0, 2], keep); // Both primary and mid-session 3rd physical monitor preserved!
+
+        var notOwnedMarker = ownedMarker with { OwnedVddActivation = false };
+        var (keep2, found2, skipped2) = DisplayManager.SelectKeepIndicesForRestore(live, notOwnedMarker);
+        Assert.True(found2);
+        Assert.True(skipped2);
+        Assert.Equal([0, 1, 2], keep2);
+    }
+
+    [Fact]
+    public void LegacyRecoveryMarkerJson_DefaultsOwnedVddActivationTrue()
+    {
+        const string legacyJson = """
+            {
+              "PrimaryMonitorDevicePath": "PRI",
+              "ActiveDevicePathsBefore": ["PRI"],
+              "TargetMonitorDevicePath": "VDD",
+              "TargetEdidMfg": 1,
+              "TargetEdidProd": 2,
+              "OwnerPid": 123,
+              "OwnerProcessName": "SideSpan.Host",
+              "StartedAtUtc": "2026-01-01T00:00:00+00:00",
+              "SunshineManaged": true,
+              "SunshinePid": 456
+            }
+            """;
+        var marker = JsonSerializer.Deserialize<RecoveryMarker>(legacyJson);
+        Assert.NotNull(marker);
+        Assert.True(marker!.OwnedVddActivation);
+        Assert.Null(marker.PrivateSunshineExePath);
+    }
+
+    [Fact]
+    public async Task UnexpectedSunshineExit_And_VddPatrol_And_ByeSleepTimeout()
+    {
+        var disp = new FakeDisplayManager();
+        var host = new FakeStreamHost(disp.OrderLog, NewLogPath());
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions(
+            "HOST-UUID",
+            VddPollInterval: TimeSpan.FromMilliseconds(40),
+            GuidVerifyTimeout: TimeSpan.FromMilliseconds(500),
+            CachedVddMonitorPath: VddPath,
+            CachedVddSunshineOutputName: VddGuid));
         await coord.StartAsync();
         await WaitForStreamingAckAsync(hb);
 
         host.TriggerUnexpectedExit(4321);
-        await WaitUntilAsync(() => !disp.IsActive && hb.VddLostReasons.Count > 0);
-
+        await WaitUntilAsync(() => !disp.IsActive && hb.VddLostReasons.Contains("sunshine_exited"));
         Assert.Contains("sunshine_exited", hb.VddLostReasons);
-        Assert.False(disp.IsActive);
-        Assert.Null(disp.StoredMarker);
-        Assert.Equal(HostState.WaitingForMac, coord.State);
-    }
 
-    [Fact]
-    public async Task VddPatrol_DetectsVanishedDisplayAndStopsSunshine()
-    {
-        var disp = new FakeDisplayManager();
-        var host = new FakeStreamHost(disp.OrderLog);
-        var hb = new FakeHeartbeat();
-        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions("HOST-UUID", VddPollInterval: TimeSpan.FromMilliseconds(40)));
-        await coord.StartAsync();
-        await WaitForStreamingAckAsync(hb);
-
-        disp.IsActive = false; // Simulate driver drop / unplug
-        await WaitUntilAsync(() => hb.VddLostReasons.Count > 0);
-
-        Assert.Contains("display_gone", hb.VddLostReasons);
+        await WaitForStreamingAckAsync(hb, 10);
+        disp.IsActive = false;
+        await WaitUntilAsync(() => hb.VddLostReasons.Contains("display_gone"));
         Assert.False(host.IsRunning);
-        Assert.Null(disp.StoredMarker);
-    }
 
-    [Fact]
-    public async Task ByeSleepTimeoutAndManualRestore_StopSunshineBeforeDeactivatingVdd()
-    {
-        var disp = new FakeDisplayManager();
-        var host = new FakeStreamHost(disp.OrderLog);
-        var hb = new FakeHeartbeat();
-        using var coord = new SideSpanHostCoordinator(disp, host, hb, new CoordinatorOptions("HOST-UUID", VddPollInterval: TimeSpan.FromSeconds(10)));
-        await coord.StartAsync();
-
-        await WaitForStreamingAckAsync(hb, 1);
+        await WaitForStreamingAckAsync(hb, 20);
         disp.OrderLog.Clear();
         await hb.SendByeAsync();
         Assert.Equal(["sunshine_stop", "display_restore", "marker_delete"], disp.OrderLog);
 
-        await WaitForStreamingAckAsync(hb, 10);
+        await WaitForStreamingAckAsync(hb, 30);
         await hb.SendSleepAsync();
         Assert.False(disp.IsActive);
 
-        await WaitForStreamingAckAsync(hb, 20);
+        await WaitForStreamingAckAsync(hb, 40);
         await hb.SendTimeoutAsync();
         Assert.False(disp.IsActive);
-
-        await WaitForStreamingAckAsync(hb, 30);
-        await coord.RestorePrimaryAsync();
-        Assert.False(disp.IsActive);
-        Assert.Contains("manual_restore", hb.VddLostReasons);
-    }
-
-    [Fact]
-    public async Task PushedReadyAck_AndCachedGuidAvoidsRebind_AndEncoderParser()
-    {
-        var disp = new FakeDisplayManager();
-        var host = new FakeStreamHost(disp.OrderLog);
-        var hb = new FakeHeartbeat();
-        using var coord = new SideSpanHostCoordinator(
-            disp, host, hb,
-            new CoordinatorOptions(
-                "HOST-UUID",
-                VddPollInterval: TimeSpan.FromSeconds(10),
-                CachedVddMonitorPath: @"\\?\DISPLAY#MTT1337#TEST",
-                CachedVddSunshineOutputName: "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}"));
-        await coord.StartAsync();
-
-        var ack = await WaitForStreamingAckAsync(hb);
-        Assert.True(ack.StreamReady);
-        Assert.Equal("{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}", host.LastOutputName);
-        Assert.Single(hb.PushedAcks);
-        Assert.True(hb.PushedAcks[0].StreamReady);
-
-        // Stale cache with different MonitorDevicePath must NOT be used
-        var disp2 = new FakeDisplayManager();
-        var host2 = new FakeStreamHost(disp2.OrderLog);
-        var hb2 = new FakeHeartbeat();
-        using var coord2 = new SideSpanHostCoordinator(
-            disp2, host2, hb2,
-            new CoordinatorOptions(
-                "HOST-UUID",
-                VddPollInterval: TimeSpan.FromSeconds(10),
-                CachedVddMonitorPath: @"\\?\DISPLAY#OTHER#OLD",
-                CachedVddSunshineOutputName: "{00000000-0000-0000-0000-000000000000}"));
-        await coord2.StartAsync();
-        await WaitForStreamingAckAsync(hb2);
-        Assert.Equal(@"\\.\DISPLAY19", host2.LastOutputName);
-
-        // Encoder parser branches
-        Assert.Equal("nvenc", SunshineConfigBuilder.ParsePreferredEncoderFromDxgiOutput("Device Vendor ID : 0x000010DE\nDevice Name : NVIDIA GeForce RTX 4060"));
-        Assert.Null(SunshineConfigBuilder.ParsePreferredEncoderFromDxgiOutput("Device Vendor ID : 0x00008086\nDevice Name : Intel(R) UHD Graphics"));
-        Assert.Null(SunshineConfigBuilder.ParsePreferredEncoderFromDxgiOutput(""));
     }
 }

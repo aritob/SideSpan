@@ -40,6 +40,24 @@ public sealed record RescuedWindow(
     bool WasMinimized,
     string RectSource);
 
+public enum DisplayRestoreStatus
+{
+    Restored,
+    OrphanVddDeactivated,
+    NothingToRestore,
+    SkippedNotOwned,
+    Failed
+}
+
+public sealed record DisplayRestoreResult(
+    DisplayRestoreStatus Status,
+    string Message,
+    int RescuedWindows,
+    bool PersistedToDatabase)
+{
+    public bool IsOk => Status != DisplayRestoreStatus.Failed;
+}
+
 /// <summary>
 /// Semantic crash-recovery marker persisted to disk (ZERO raw AdapterLuid bytes!).
 /// Restore re-queries live DisplayConfig paths and resolves current LUIDs safely.
@@ -54,7 +72,10 @@ public sealed record RecoveryMarker(
     string OwnerProcessName,
     DateTimeOffset StartedAtUtc,
     bool SunshineManaged,
-    int? SunshinePid);
+    int? SunshinePid,
+    bool OwnedVddActivation = true,
+    string? PrivateSunshineExePath = null,
+    DateTimeOffset? PrivateSunshineStartTimeUtc = null);
 
 public sealed record DisplayEnableOptions(
     string? TargetMonitorDevicePath = null,
@@ -70,7 +91,9 @@ public sealed record DisplayEnableResult(
     int ValidateCode,
     int ApplyCode,
     DisplayEntry? TargetEntry,
-    string Message);
+    string Message,
+    bool WasOwnedBySession = false,
+    RecoveryMarker? PreActivationMarker = null);
 
 public sealed record SemanticRestoreResult(
     bool Success,
@@ -80,7 +103,16 @@ public sealed record SemanticRestoreResult(
     bool TargetStillActive,
     double PrimaryHzAfter,
     IReadOnlyList<RescuedWindow> RescuedWindows,
-    string Message);
+    string Message,
+    DisplayRestoreStatus Status = DisplayRestoreStatus.Restored,
+    bool PersistedToDatabase = false)
+{
+    public DisplayRestoreResult ToRestoreResult() => new(
+        Status: Success && Status == DisplayRestoreStatus.Failed ? DisplayRestoreStatus.Restored : Status,
+        Message: Message,
+        RescuedWindows: RescuedWindows.Count,
+        PersistedToDatabase: PersistedToDatabase);
+}
 
 public interface IDisplayManager
 {
@@ -90,6 +122,7 @@ public interface IDisplayManager
     DisplayEnableResult EnsureVirtualDisplayActive(DisplayEnableOptions options);
     RecoveryMarker CreateMarkerForTarget(DisplayEntry target, bool sunshineManaged, int? sunshinePid);
     SemanticRestoreResult RestoreFromMarker(RecoveryMarker marker, bool rescueWindows = true);
+    DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? matchSubstring = null, bool rescueWindows = true);
     RecoveryMarker? TryReadRecoveryMarker();
     void WriteRecoveryMarker(RecoveryMarker marker);
     void DeleteRecoveryMarker();

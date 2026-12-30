@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #error "AppVersion must be passed via /DAppVersion=..."
 #endif
 #ifndef AppUrl
   #define AppUrl ""
@@ -68,16 +68,19 @@ Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""SideSpan-Ho
 Filename: "{app}\SideSpan.exe"; Description: "Launch SideSpan"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; Safely stop only SideSpan-owned processes, run semantic display recovery, and remove scoped firewall rules
-Filename: "taskkill"; Parameters: "/IM SideSpan.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "KillSideSpanLauncher"
-Filename: "taskkill"; Parameters: "/IM SideSpan.Host.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "KillSideSpanHost"
-Filename: "powershell"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Get-CimInstance Win32_Process -Filter \""Name='sunshine.exe'\"" | Where-Object {{ $_.ExecutablePath -eq '{app}\runtime\sunshine\sunshine.exe' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"""; Flags: runhidden waituntilterminated; RunOnceId: "KillPrivateSunshine"
+; P0-02: Stop ONLY processes whose normalized full ExecutablePath matches THIS installation directory.
+; Never uses `taskkill /IM` so concurrent portable instances in other folders survive untouched.
 Filename: "{app}\runtime\host\SideSpan.Host.exe"; Parameters: "--recover-only"; Flags: runhidden waituntilterminated; RunOnceId: "RecoverDisplay"
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""SideSpan-Host-TCP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwTcp"
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""SideSpan-Host-UDP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwUdp"
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}\runtime"
+; P0-02: NEVER recursively delete {app}\runtime; Inno Setup removes only its own tracked files,
+; and dirifempty reclaims empty folders while preserving arbitrary user files.
+Type: dirifempty; Name: "{app}\runtime\host"
+Type: dirifempty; Name: "{app}\runtime\mac"
+Type: dirifempty; Name: "{app}\runtime\sunshine"
+Type: dirifempty; Name: "{app}\runtime"
 Type: dirifempty; Name: "{app}"
 
 [Code]
@@ -86,6 +89,44 @@ begin
   Result := DirExists('C:\VirtualDisplayDriver') or
             RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\MttVDD') or
             RegKeyExists(HKLM, 'SOFTWARE\VirtualDrivers');
+end;
+
+function EscapePowerShellSingleQuoted(const S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '''', '''''', True);
+end;
+
+procedure StopInstalledProcessesByFullPath();
+var
+  AppDir, PsCmd: String;
+  ResultCode: Integer;
+begin
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  PsCmd :=
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$root = [System.IO.Path]::GetFullPath(''' + EscapePowerShellSingleQuoted(AppDir) + '''); ' +
+    '$targets = @(' +
+      '[System.IO.Path]::GetFullPath((Join-Path $root ''SideSpan.exe'')), ' +
+      '[System.IO.Path]::GetFullPath((Join-Path $root ''runtime\host\SideSpan.Host.exe'')), ' +
+      '[System.IO.Path]::GetFullPath((Join-Path $root ''runtime\sunshine\sunshine.exe''))' +
+    '); ' +
+    'Get-CimInstance Win32_Process -Filter \"Name=''SideSpan.exe'' OR Name=''SideSpan.Host.exe'' OR Name=''sunshine.exe''\" | ' +
+    'ForEach-Object { ' +
+      'if ($_.ExecutablePath) { ' +
+        '$exe = [System.IO.Path]::GetFullPath($_.ExecutablePath); ' +
+        'if ($targets | Where-Object { [string]::Equals($_, $exe, [System.StringComparison]::OrdinalIgnoreCase) }) { ' +
+          'Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue ' +
+        '} ' +
+      '} ' +
+    '}"';
+  Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopInstalledProcessesByFullPath();
+  Result := True;
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;

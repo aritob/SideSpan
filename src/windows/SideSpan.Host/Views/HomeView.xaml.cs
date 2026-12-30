@@ -71,8 +71,16 @@ public sealed partial class HomeView : UserControl
         RestoreButton.IsEnabled = false;
         try
         {
-            var (ok, msg) = await _state.RestorePrimaryAsync();
-            ShowFeedback(msg, ok ? InfoBarSeverity.Success : InfoBarSeverity.Error);
+            var res = await _state.RestorePrimaryAsync();
+            var severity = res.Status switch
+            {
+                SideSpan.Core.Display.DisplayRestoreStatus.Restored => InfoBarSeverity.Success,
+                SideSpan.Core.Display.DisplayRestoreStatus.OrphanVddDeactivated => InfoBarSeverity.Success,
+                SideSpan.Core.Display.DisplayRestoreStatus.NothingToRestore => InfoBarSeverity.Informational,
+                SideSpan.Core.Display.DisplayRestoreStatus.SkippedNotOwned => InfoBarSeverity.Informational,
+                _ => InfoBarSeverity.Error
+            };
+            ShowFeedback(res.Message, severity);
         }
         finally { RestoreButton.IsEnabled = true; }
     }

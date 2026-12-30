@@ -19,7 +19,7 @@ public static class Program
             using var rLogger = new DiagnosticLogger(rPaths);
             var rDisplay = new DisplayManager(rPaths, rLogger);
             var res = rDisplay.RecoverStaleMarkerIfAny();
-            rLogger.Info("App", $"--recover-only completed: {(res == null ? "no_stale_marker" : $"ok={res.Success} msg={res.Message}")}");
+            rLogger.Info("App", $"--recover-only completed: {(res == null ? "no_stale_marker" : $"ok={res.Success} status={res.Status} persisted={res.PersistedToDatabase} msg={res.Message}")}");
             return res == null || res.Success ? 0 : 1;
         }
 

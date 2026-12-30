@@ -9,8 +9,7 @@ using System.Text;
 [assembly: AssemblyProduct("SideSpan")]
 [assembly: AssemblyDescription("通过网线，使 Mac 成为 Windows 的低延迟拓展屏")]
 [assembly: AssemblyCompany("SideSpan Contributors")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+// AssemblyVersion / AssemblyFileVersion are injected at build time via LauncherVersion.g.cs from root VERSION.
 
 internal static class Launcher
 {

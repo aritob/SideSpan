@@ -19,12 +19,23 @@ public sealed partial class MainWindow : Window
     private readonly InstallMacView _installView;
     private readonly AboutView _aboutView;
     private readonly Action _onHideToTray;
+    private readonly Action? _onSystemEndSession;
+    private WndProcDelegate? _wndProcDelegate;
+    private nint _prevWndProc;
     private bool _forceClose;
 
-    public MainWindow(HostUiState state, Action onHideToTray, Func<Task> onExitRequested, Func<bool, Task> onUninstallRequested)
+    private delegate nint WndProcDelegate(nint hwnd, uint msg, nint wParam, nint lParam);
+
+    public MainWindow(
+        HostUiState state,
+        Action onHideToTray,
+        Func<Task> onExitRequested,
+        Func<bool, Task> onUninstallRequested,
+        Action? onSystemEndSession = null)
     {
         _state = state;
         _onHideToTray = onHideToTray;
+        _onSystemEndSession = onSystemEndSession;
 
         InitializeComponent();
 
@@ -86,8 +97,35 @@ public sealed partial class MainWindow : Window
                 AppWindow.SetIcon(iconPath);
 
             AppWindow.Changed += (_, _) => UpdateTitleBarInset();
+            InstallEndSessionSubclass(hwnd);
         }
         catch { }
+    }
+
+    private void InstallEndSessionSubclass(nint hwnd)
+    {
+        if (_onSystemEndSession == null || _wndProcDelegate != null)
+            return;
+
+        _wndProcDelegate = (hWnd, msg, wParam, lParam) =>
+        {
+            const uint WM_QUERYENDSESSION = 0x0011;
+            const uint WM_ENDSESSION = 0x0016;
+            if (msg == WM_QUERYENDSESSION)
+            {
+                _onSystemEndSession.Invoke();
+                return 1; // Allow shutdown to proceed
+            }
+            if (msg == WM_ENDSESSION && wParam != 0)
+            {
+                _onSystemEndSession.Invoke();
+                return 0;
+            }
+            return CallWindowProc(_prevWndProc, hWnd, msg, wParam, lParam);
+        };
+
+        nint newProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate);
+        _prevWndProc = SetWindowLongPtr(hwnd, -4 /* GWLP_WNDPROC */, newProc);
     }
 
     public void SelectTab(string tag)
@@ -143,6 +181,11 @@ public sealed partial class MainWindow : Window
     public void ForceClose()
     {
         _installView.StopServerIfRunning();
+        if (_prevWndProc != 0)
+        {
+            try { SetWindowLongPtr(Hwnd, -4 /* GWLP_WNDPROC */, _prevWndProc); } catch { }
+            _prevWndProc = 0;
+        }
         _forceClose = true;
         Close();
     }
@@ -361,6 +404,8 @@ public sealed partial class MainWindow : Window
     [DllImport("dwmapi.dll", SetLastError = true)] private static extern int DwmSetWindowAttribute(nint hwnd, int attr, ref int val, int size);
     [DllImport("dwmapi.dll", SetLastError = true)] private static extern int DwmGetWindowAttribute(nint hwnd, int attr, out int val, int size);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out RECT rect);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] private static extern nint SetWindowLongPtr(nint hwnd, int index, nint newLong);
+    [DllImport("user32.dll", EntryPoint = "CallWindowProcW")] private static extern nint CallWindowProc(nint lpPrevWndFunc, nint hwnd, uint msg, nint wParam, nint lParam);
     [DllImport("user32.dll")] private static extern bool PrintWindow(nint hwnd, nint hdc, uint flags);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
     [DllImport("user32.dll")] private static extern nint GetDC(nint hwnd);

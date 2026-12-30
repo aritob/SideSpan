@@ -2,6 +2,38 @@
 
 本文件记录 **SideSpan** 的主要版本演进（遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；纯文档更新不递增版本号也不单独重出安装包）。
 
+## v1.1.1（2026-12-30）
+
+紧急稳定性、安全性与隐私热修复版本（Batch 1），集中闭合卸载误伤、主屏防误传硬门禁、显示恢复持久化、孤儿进程清理、证书固定 fail-closed、日志脱敏漏洞与发行隐私清理。
+
+### 核心修复与加固
+- **显示恢复、防重启复活与多屏保护（`FB-007` / `P1-07` / `P2-11`）**：
+  - `DisplayTopology` 新增单次原子 `DisplaySnapshot`，彻底消除双次采样按索引对齐隐患；
+  - 启用虚拟屏绝不写入 CCD 持久库；会话恢复前先在内存捕获前序拓扑与 `OwnedVddActivation`，仅关闭本会话启用的目标虚拟屏并**完整保留会话期间新接入的物理外接屏**，移除目标后在保留有效物理主屏前提下带 `SDC_SAVE_TO_DATABASE` 持久化（失败自动降级重试）；
+  - 新增 Windows 关机/注销同步恢复钩子（原生 Win32 `WM_QUERYENDSESSION`/`WM_ENDSESSION` + `AppDomain.ProcessExit`，有界超时 ≤ 2.5 s）；
+  - 手动「恢复主屏」支持清理无 marker 的残留活跃 `MttVDD`，并返回结构化结果（`Restored` / `OrphanVddDeactivated` / `NothingToRestore` / `SkippedNotOwned` / `Failed`），不再在无活跃虚拟屏时假报成功；恢复失败保留 marker 以备重试；
+  - 关闭前先清除 `_vddActive` 消除 `VddPatrolLoopAsync` 误报竞态；修复实测捕获的 `manual_restore` 后同会话在途心跳 1 ms 内误重新拉起虚拟屏的竞态（抑制已手动恢复的旧 `sessionId`，Mac 主动重连生成新 `sessionId` 零延迟放行）。
+- **主屏防误传硬门禁（`P0-01`）**：
+  - 移除虚拟屏启用后的 `?? target` 伪成功兜底与 GDI 名称（`\\.\DISPLAYx`）放行路径；
+  - `StreamHostController` 启动私有 Sunshine 前将旧日志轮转为 `sunshine-private.prev.log`，保证每次严格从字节 `0` 读取本次启动日志（根治 Sunshine 启动截断日志导致字节偏移跳过设备列表行的问题）；仅当本次启动日志实证 `config: 'output_name'` 与实时虚拟屏 `{GUID}` 一致时才允许下发 `streamReady=true`，否则立即停私有 Sunshine、回滚虚拟屏并进入可恢复错误态。
+- **孤儿私有 Sunshine 根治（`P1-08`）**：
+  - 新增 `ProcessJobObject`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），宿主异常终止或被强杀时内核即时回收私有 `sunshine.exe`（实测 300 ms 内同步退出）；
+  - `--recover-only` 与残留清理仅在核对**完整可执行路径 + 启动时间**严格匹配 SideSpan 私有实例时才终止进程，绝不误杀用户默认 Sunshine。
+- **卸载器零误伤加固（`P0-02`）**：
+  - `SideSpan.iss` 移除 `[UninstallDelete]` 中的 `Type: filesandordirs; Name: "{app}\runtime"`，改为仅清理 Inno Setup 自身受管文件与 `dirifempty` 空目录链，100% 保护用户在 `{app}` 及 `{app}\runtime` 下存放的任意个人文件；
+  - 移除 `taskkill /IM SideSpan.exe /F` 与 `SideSpan.Host.exe /F`，改用规范化完整 `ExecutablePath` 精确匹配，确保其他目录下的并发便携实例存活不受影响。
+- **macOS 证书固定 Fail-Closed 与双端日志脱敏统一（`B2` / `B1`）**：
+  - `PairingStore.swift` 将可空 `Data?` 替换为显式 `ServerTrustPolicy`（`.initialPairingTOFU` / `.pinnedDER(Data)`），已配对状态下若保存的服务端证书 PEM 损坏或为空，立即抛出 `PairError.corruptPinnedCertificate`，绝不静默降级为 TOFU；
+  - 修复 macOS `DiagnosticLogger.swift` 原始字符串 `""` 双引号缺陷，统一双端脱敏规则（覆盖多行 PEM、`Authorization: Basic/Bearer`、JSON 凭据字段含转义引号、以及无引号/双引号/单引号 `key=value` 与查询参数）。
+- **单一版本源、发行隐私清理与干净校验和（`C1` / `C2` / `C4`）**：
+  - `VERSION`（`1.1.1`）作为全仓唯一版本源：`Launcher.cs` 与 `launcher.manifest` 构建期动态注入版本号、`SideSpan.iss` 未传 `/DAppVersion` 硬报错（`#error`）、`SideSpanCoreTests` 动态读取根 `VERSION`；
+  - Windows 发布开启 `<PathMap>`、Release `<ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>` 与 `-p:DebugType=none -p:DebugSymbols=false`，新增自动门禁扫描确认 **`PDB_COUNT=0`** 且自研二进制（`SideSpan.exe` / `SideSpan.Host.dll` / `SideSpan.Core.dll`）零编译机用户名与本机路径命中；macOS Release 启用 `-file-prefix-map` / `-ffile-prefix-map` 与 `strip -x`；
+  - `dist/SHA256SUMS.txt` 每次严格仅基于当前 `v1.1.1` 的 3 个发行包重建。
+- **自动化测试**：Windows `SideSpan.Core.Tests` **`66/66`** 全部通过（0 警告 0 错误）；macOS `SideSpanCoreTests` **`68/68`** 全部通过（`-warnings-as-errors`）。
+
+### 已知说明
+- macOS 静态链接的预编译 `OpenSSL 3.5`（`libcrypto.a`）仍保留构建期 `OPENSSLDIR` 路径字符串；自研 Swift/C 代码已通过前缀映射与 `strip -x` 实现零路径泄露。
+
 ## v1.1.0（2026-12-30）
 
 集中闭环 `v1.0.0` 首发后收集的 6 项真机体验反馈，并升级为双端 **5 栏高度对称** 导航结构。

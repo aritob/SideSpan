@@ -100,6 +100,7 @@ public enum PairError: LocalizedError {
     case httpStatus(Int, String)
     case xmlError(String)
     case protocolError(String)
+    case corruptPinnedCertificate
     case pinMismatch
     case serverBusy
     case unauthorized
@@ -114,6 +115,7 @@ public enum PairError: LocalizedError {
         case .httpStatus(let code, let path): return "HTTP \(code) from \(path)"
         case .xmlError(let msg): return "XML error: \(msg)"
         case .protocolError(let msg): return "Protocol error: \(msg)"
+        case .corruptPinnedCertificate: return "已保存的主机证书已损坏，请在「维护与诊断」中重置配对后重新配对。"
         case .pinMismatch: return "Pairing verification failed (check PIN and retry)"
         case .serverBusy: return "Host returned 409 conflict (another pairing session may be active)"
         case .unauthorized: return "Host returned 401 unauthorized (client cert not paired or revoked)"
@@ -196,25 +198,46 @@ public enum CryptoIdentityHelper {
     }
 }
 
+/// Explicit TLS server trust policy (prevents accidental nil-to-TOFU downgrade).
+public enum ServerTrustPolicy: Equatable, Sendable {
+    case initialPairingTOFU
+    case pinnedDER(Data)
+}
+
 /// Strict fail-closed certificate pinning delegate.
-/// When `pinnedServerCertDER` is set, ANY missing, empty, or mismatched certificate chain cancels the challenge.
+/// When policy is `.pinnedDER`, ANY missing, empty, or mismatched certificate chain cancels the challenge.
 public final class PinningSessionDelegate: NSObject, URLSessionDelegate {
     private let credential: URLCredential
-    private let pinnedServerCertDER: Data?
+    private let trustPolicy: ServerTrustPolicy
 
-    public init(credential: URLCredential, pinnedServerCertDER: Data?) {
+    public init(credential: URLCredential, trustPolicy: ServerTrustPolicy) {
         self.credential = credential
-        self.pinnedServerCertDER = pinnedServerCertDER
+        self.trustPolicy = trustPolicy
     }
 
-    public static func shouldTrustLeafDER(expectedDER: Data?, actualDER: Data?) -> Bool {
-        guard let expected = expectedDER else {
-            return true // Initial TOFU step 5 before final pin commit
+    public static func shouldTrustLeafDER(policy: ServerTrustPolicy, actualDER: Data?) -> Bool {
+        switch policy {
+        case .initialPairingTOFU:
+            return true
+        case .pinnedDER(let expected):
+            guard !expected.isEmpty, let actual = actualDER, !actual.isEmpty else {
+                return false
+            }
+            return actual == expected
         }
-        guard let actual = actualDER, !actual.isEmpty else {
-            return false // Fail-closed when pinned cert is expected but leaf missing
+    }
+
+    public static func requirePinnedPolicy(fromPEM pemData: Data) throws -> ServerTrustPolicy {
+        guard let str = String(data: pemData, encoding: .utf8) else {
+            throw PairError.corruptPinnedCertificate
         }
-        return actual == expected
+        let base64 = str.components(separatedBy: .newlines)
+            .filter { !$0.hasPrefix("-----") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .joined()
+        guard !base64.isEmpty, let der = Data(base64Encoded: base64), !der.isEmpty else {
+            throw PairError.corruptPinnedCertificate
+        }
+        return .pinnedDER(der)
     }
 
     public func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -227,7 +250,7 @@ public final class PinningSessionDelegate: NSObject, URLSessionDelegate {
         if method == NSURLAuthenticationMethodServerTrust, let trust = challenge.protectionSpace.serverTrust {
             let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate]
             let actualDER = chain?.first.map { SecCertificateCopyData($0) as Data }
-            if Self.shouldTrustLeafDER(expectedDER: pinnedServerCertDER, actualDER: actualDER) {
+            if Self.shouldTrustLeafDER(policy: trustPolicy, actualDER: actualDER) {
                 completionHandler(.useCredential, URLCredential(trust: trust))
             } else {
                 completionHandler(.cancelAuthenticationChallenge, nil)
@@ -544,6 +567,13 @@ public final class PairingStore: PairingClientProtocol {
     }
 
     private func makeMTLSSession(identity: ClientIdentity, serverCertPEM: Data) throws -> (session: URLSession, cleanup: () -> Void) {
+        // B2 fail-closed: ALWAYS require a valid pinned DER when a serverCertPEM is provided.
+        // Never silently downgrade a corrupt/empty PEM to .initialPairingTOFU.
+        let policy = try PinningSessionDelegate.requirePinnedPolicy(fromPEM: serverCertPEM)
+        return try makeMTLSSession(identity: identity, trustPolicy: policy)
+    }
+
+    private func makeMTLSSession(identity: ClientIdentity, trustPolicy: ServerTrustPolicy) throws -> (session: URLSession, cleanup: () -> Void) {
         let p12Data = try CryptoIdentityHelper.buildP12(certPEM: identity.certPEM, keyPEM: identity.keyPEM)
         let tmpKcPath = "/tmp/sidespan-kc-\(UUID().uuidString).keychain-db"
         var rawId: UnsafeMutableRawPointer?
@@ -566,7 +596,7 @@ public final class PairingStore: PairingClientProtocol {
             ss_cleanup_temp_keychain(kcPtr, tmpKcPath)
         }
         let cred = URLCredential(identity: secId, certificates: nil, persistence: .none)
-        let delegate = PinningSessionDelegate(credential: cred, pinnedServerCertDER: pemToDER(serverCertPEM))
+        let delegate = PinningSessionDelegate(credential: cred, trustPolicy: trustPolicy)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
@@ -657,12 +687,6 @@ public final class PairingStore: PairingClientProtocol {
             }
         }
         return rc == 1
-    }
-
-    private func pemToDER(_ pemData: Data) -> Data? {
-        guard let str = String(data: pemData, encoding: .utf8) else { return nil }
-        let base64 = str.components(separatedBy: .newlines).filter { !$0.hasPrefix("-----") && !$0.isEmpty }.joined()
-        return Data(base64Encoded: base64)
     }
 
     private func hexEncode(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }

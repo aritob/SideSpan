@@ -33,7 +33,7 @@ public sealed class HostUiState
     private readonly DiagnosticLogger _logger;
     private readonly StartupRegistryHelper _startupHelper;
     private readonly bool _isIsolated;
-    private readonly Func<Task> _onRestorePrimary;
+    private readonly Func<Task<DisplayRestoreResult>> _onRestorePrimary;
     private readonly Func<Task> _onEnsurePairingReady;
     private readonly Action<string> _onThemeChanged;
 
@@ -57,7 +57,7 @@ public sealed class HostUiState
         DiagnosticLogger logger,
         StartupRegistryHelper startupHelper,
         bool isIsolated,
-        Func<Task> onRestorePrimary,
+        Func<Task<DisplayRestoreResult>> onRestorePrimary,
         Action<string> onThemeChanged,
         Func<Task>? onEnsurePairingReady = null)
     {
@@ -245,17 +245,18 @@ public sealed class HostUiState
         return new HostStatusSnapshot(_state, head, modeTag, sub, engHead, engTag, engSub, details, _directIPv4, healthy, warn);
     }
 
-    public async Task<(bool Ok, string Message)> RestorePrimaryAsync()
+    public async Task<DisplayRestoreResult> RestorePrimaryAsync()
     {
         try
         {
-            await _onRestorePrimary();
-            return (true, "已安全恢复主屏并拉回离屏窗口。");
+            var res = await _onRestorePrimary();
+            RefreshEnvironment();
+            return res;
         }
         catch (Exception ex)
         {
             _logger.Error("UI", "Manual restore failed", ex);
-            return (false, $"恢复主屏失败：{ex.Message}");
+            return new DisplayRestoreResult(DisplayRestoreStatus.Failed, $"恢复主屏失败：{ex.Message}", 0, false);
         }
     }
 

@@ -304,11 +304,35 @@ do {
     expect(pairing.lastLaunchedAppId == "881448767", "auto-resolved Desktop appId decoupled from hostUuid")
     expect(startedRtsp == "rtspenc://[fe80::93da:d860:8c52:19ba%en7]:48010", "rtspSessionUrl zone normalized")
 
-    // PinningSessionDelegate fail-closed checks
-    expect(!PinningSessionDelegate.shouldTrustLeafDER(expectedDER: Data([1, 2, 3]), actualDER: nil), "pinning fail-closed when leaf missing")
-    expect(!PinningSessionDelegate.shouldTrustLeafDER(expectedDER: Data([1, 2, 3]), actualDER: Data()), "pinning fail-closed when leaf empty")
-    expect(!PinningSessionDelegate.shouldTrustLeafDER(expectedDER: Data([1, 2, 3]), actualDER: Data([4, 5, 6])), "pinning fail-closed when leaf mismatched")
-    expect(PinningSessionDelegate.shouldTrustLeafDER(expectedDER: Data([1, 2, 3]), actualDER: Data([1, 2, 3])), "pinning allows exact match")
+    // PinningSessionDelegate strict ServerTrustPolicy fail-closed checks (B2)
+    expect(!PinningSessionDelegate.shouldTrustLeafDER(policy: .pinnedDER(Data([1, 2, 3])), actualDER: nil), "pinning fail-closed when leaf missing")
+    expect(!PinningSessionDelegate.shouldTrustLeafDER(policy: .pinnedDER(Data([1, 2, 3])), actualDER: Data()), "pinning fail-closed when leaf empty")
+    expect(!PinningSessionDelegate.shouldTrustLeafDER(policy: .pinnedDER(Data([1, 2, 3])), actualDER: Data([4, 5, 6])), "pinning fail-closed when leaf mismatched")
+    expect(!PinningSessionDelegate.shouldTrustLeafDER(policy: .pinnedDER(Data()), actualDER: Data([1, 2, 3])), "pinning fail-closed when expected DER empty")
+    expect(PinningSessionDelegate.shouldTrustLeafDER(policy: .pinnedDER(Data([1, 2, 3])), actualDER: Data([1, 2, 3])), "pinning allows exact match")
+    expect(PinningSessionDelegate.shouldTrustLeafDER(policy: .initialPairingTOFU, actualDER: nil), "explicit TOFU policy permits initial pairing handshake")
+    do {
+        _ = try PinningSessionDelegate.requirePinnedPolicy(fromPEM: Data("not-valid-base64!!!".utf8))
+        expect(false, "corrupt PEM must throw corruptPinnedCertificate")
+    } catch PairError.corruptPinnedCertificate {
+        expect(true, "corrupt PEM throws corruptPinnedCertificate (fail-closed)")
+    } catch {
+        expect(false, "unexpected error for corrupt PEM", "\(error)")
+    }
+    do {
+        _ = try PinningSessionDelegate.requirePinnedPolicy(fromPEM: Data("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n".utf8))
+        expect(false, "empty PEM must throw corruptPinnedCertificate")
+    } catch PairError.corruptPinnedCertificate {
+        expect(true, "empty PEM throws corruptPinnedCertificate (fail-closed)")
+    } catch {
+        expect(false, "unexpected error for empty PEM", "\(error)")
+    }
+    do {
+        let validPolicy = try PinningSessionDelegate.requirePinnedPolicy(fromPEM: Data("-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n".utf8))
+        expect(validPolicy == .pinnedDER(Data([1, 2, 3])), "valid PEM parses to pinnedDER")
+    } catch {
+        expect(false, "valid PEM failed to parse", "\(error)")
+    }
 
     // vdd_lost("display_gone") clears display & stops stream immediately
     hb.onEvent?(.vddLost(reason: "display_gone"))
@@ -373,11 +397,26 @@ expect(nalus[0] == Data([0x67, 0x42]) && nalus[1] == Data([0x68, 0xCE]) && nalus
 let packed = AnnexBParser.packLengthPrefixedAVCC(nalus)
 expect(packed.prefix(4) == Data([0, 0, 0, 2]) && packed.count == (4 + 2) + (4 + 2) + (4 + 3), "4-byte BE AVCC packing")
 
-// 5. LogRedactorTests
+// 5. LogRedactorTests (B1 aligned with Windows)
 print("[5] LogRedactorTests")
-let dirty = "Authorization: Basic c2VjcmV0\npin=1234 riKey=deadbeef0123\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n-----END PRIVATE KEY-----"
+let dirty = """
+Connected to 192.168.88.1:48989 mode=2560x1600@60fps
+Authorization: Basic c2VjcmV0
+Authorization: Bearer eyJhbGciOi.tokSecret
+{"password":"MyPassword1","pass":"passVal","pin":"1234","riKey":"rkHex01","aesKey":"akHex02","salt":"saltHex","clientSecret":"csHex","clientSignature":"csig","serverSignature":"ssig","secret":"sec\\"quoted","token":"tokVal","authorization":"authVal","pairing_id":"pair99"}
+GET /launch?pin=4829&salt=abcd&mode=2560x1600
+pin="7788" password='abc 123' riKey=deadbeef0123
+-----BEGIN RSA PRIVATE KEY-----
+MIIEvQIBADAN
+-----END RSA PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIDXTCCAkW
+-----END CERTIFICATE-----
+"""
 let clean = LogRedactor.redact(dirty)
-expect(!clean.contains("c2VjcmV0") && !clean.contains("1234") && !clean.contains("deadbeef0123") && !clean.contains("MIIEvQIBADAN"), "redacts auth/pin/riKey/PEM")
+expect(clean.contains("192.168.88.1:48989") && clean.contains("2560x1600@60fps") && clean.contains("mode=2560x1600"), "preserves normal telemetry fields")
+let leaked = ["c2VjcmV0", "eyJhbGciOi.tokSecret", "MyPassword1", "passVal", "1234", "rkHex01", "akHex02", "saltHex", "csHex", "csig", "ssig", "quoted", "tokVal", "authVal", "pair99", "4829", "abcd", "7788", "abc 123", "deadbeef0123", "MIIEvQIBADAN", "MIIDXTCCAkW"].filter { clean.contains($0) }
+expect(leaked.isEmpty, "redacts all auth/JSON/quoted/unquoted/PEM secrets", "leaked: \(leaked)")
 expect(clean.contains("[REDACTED]") && clean.contains("[REDACTED_PEM_BLOCK]"), "redaction placeholders present")
 
 // 6. CryptoAndIdentityTests
@@ -401,9 +440,20 @@ do {
     expect(false, "CryptoIdentityHelper.generateIdentity()", "\(error)")
 }
 
-// 7. VersionAndNetworkSmokeTests
+// 7. VersionAndNetworkSmokeTests (C1 single source of truth)
 print("[7] VersionAndNetworkSmokeTests")
-expect(SideSpanVersion.current() == "1.1.0", "reads single-source-of-truth VERSION=1.1.0", "got \(SideSpanVersion.current())")
+let expectedVersion: String = {
+    if let envPath = ProcessInfo.processInfo.environment["SIDESPAN_VERSION_FILE"],
+       let raw = try? String(contentsOfFile: envPath, encoding: .utf8) {
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let relPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("../../VERSION").path
+    if let raw = try? String(contentsOfFile: relPath, encoding: .utf8) {
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return ""
+}()
+expect(!expectedVersion.isEmpty && SideSpanVersion.current() == expectedVersion, "reads single-source-of-truth VERSION dynamically", "expected=\(expectedVersion) got=\(SideSpanVersion.current())")
 let browser = NWBrowser(for: .bonjour(type: "_sidespan._udp", domain: "local."), using: NWParameters())
 browser.cancel()
 expect(true, "Network.NWBrowser available on macOS 13 CLT")

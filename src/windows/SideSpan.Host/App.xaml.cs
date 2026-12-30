@@ -31,6 +31,7 @@ public partial class App : Application
     private CancellationTokenSource? _rebindDebounceCts;
     private bool _isIsolated;
     private bool _exiting;
+    private int _shutdownRestoreOnce;
 
     public App(string[] args)
     {
@@ -94,7 +95,8 @@ public partial class App : Application
                 _tray?.ShowHiddenToTrayTipOnce();
             },
             onExitRequested: ExitApplicationAsync,
-            onUninstallRequested: UninstallApplicationAsync);
+            onUninstallRequested: UninstallApplicationAsync,
+            onSystemEndSession: HandleSystemEndSession);
 
         if (_isIsolated)
         {
@@ -199,6 +201,7 @@ public partial class App : Application
             _ = _coordinator.StartAsync();
             _uiState.ApplyHostState(HostState.WaitingForMac, "services_started");
             NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
             _ = Task.Run(async () =>
             {
@@ -242,12 +245,40 @@ public partial class App : Application
         }, ct);
     }
 
-    private async Task RestorePrimaryAsync()
+    private async Task<DisplayRestoreResult> RestorePrimaryAsync()
     {
         if (_coordinator != null)
-            await _coordinator.RestorePrimaryAsync();
-        else if (!_isIsolated && _displayManager != null)
-            _displayManager.RecoverStaleMarkerIfAny();
+            return await _coordinator.RestorePrimaryAsync();
+        if (!_isIsolated && _displayManager != null)
+        {
+            var stale = _displayManager.RecoverStaleMarkerIfAny();
+            if (stale != null)
+                return stale.ToRestoreResult();
+            return _displayManager.TryDeactivateOrphanVirtualDisplay(rescueWindows: true);
+        }
+        return new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "当前未检测到启用中的虚拟副屏，无需恢复。", 0, false);
+    }
+
+    private void OnProcessExit(object? sender, EventArgs e)
+    {
+        HandleSystemEndSession();
+    }
+
+    private void HandleSystemEndSession()
+    {
+        if (Interlocked.Exchange(ref _shutdownRestoreOnce, 1) != 0)
+            return;
+        try
+        {
+            _logger?.Info("App", "System end-session / process exit hook triggered; running bounded synchronous restore.");
+            _coordinator?.EmergencyShutdownRestore(TimeSpan.FromMilliseconds(2500));
+            _streamHost?.Dispose();
+            _streamHost = null;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn("App", $"System end-session restore warning: {ex.Message}");
+        }
     }
 
     private async Task UninstallApplicationAsync(bool removeDataDir)
@@ -291,6 +322,7 @@ public partial class App : Application
     private async Task ShutdownServicesAsync()
     {
         NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+        AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
         _rebindDebounceCts?.Cancel();
         _rebindDebounceCts?.Dispose();
         if (_coordinator != null)

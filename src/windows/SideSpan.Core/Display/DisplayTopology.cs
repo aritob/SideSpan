@@ -8,6 +8,15 @@ using Windows.Win32.UI.HiDpi;
 namespace SideSpan.Core.Display;
 
 /// <summary>
+/// Atomic single-query snapshot of DisplayConfig paths, modes, and parsed entries.
+/// Eliminates index-alignment hazards caused by calling QueryDisplayConfig twice.
+/// </summary>
+internal sealed record DisplaySnapshot(
+    IReadOnlyList<DisplayEntry> Displays,
+    DISPLAYCONFIG_PATH_INFO[] Paths,
+    DISPLAYCONFIG_MODE_INFO[] Modes);
+
+/// <summary>
 /// Thin, safe wrapper around Windows DisplayConfig APIs.
 /// Identifies displays strictly via MonitorDevicePath / EDID (never hardcoded GDI names like DISPLAY19).
 /// </summary>
@@ -49,10 +58,7 @@ public static unsafe class DisplayTopology
         throw new InvalidOperationException("QueryDisplayConfig repeatedly returned ERROR_INSUFFICIENT_BUFFER.");
     }
 
-    public static List<DisplayEntry> Enumerate(bool activeOnly)
-        => EnumerateRaw(activeOnly ? QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS : QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
-
-    internal static List<DisplayEntry> EnumerateRaw(QUERY_DISPLAY_CONFIG_FLAGS flags)
+    internal static DisplaySnapshot QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS flags)
     {
         var (paths, modes) = QueryRaw(flags);
         var dpiMap = QueryMonitorDpiByGdiName();
@@ -116,8 +122,47 @@ public static unsafe class DisplayTopology
                 DpiY: dpi.DpiY));
         }
 
-        return result;
+        return new DisplaySnapshot(result, paths, modes);
     }
+
+    internal static (DISPLAYCONFIG_PATH_INFO[] Paths, DISPLAYCONFIG_MODE_INFO[] Modes) CloneKeepingIndices(
+        DisplaySnapshot snapshot,
+        IEnumerable<int> keepIndices)
+    {
+        var newPaths = new List<DISPLAYCONFIG_PATH_INFO>();
+        var newModes = new List<DISPLAYCONFIG_MODE_INFO>();
+        var modeRemap = new Dictionary<uint, uint>();
+
+        uint RemapMode(uint origIdx)
+        {
+            if (origIdx == InvalidModeIndex || origIdx >= snapshot.Modes.Length)
+                return InvalidModeIndex;
+            if (modeRemap.TryGetValue(origIdx, out uint mapped))
+                return mapped;
+            uint next = (uint)newModes.Count;
+            newModes.Add(snapshot.Modes[origIdx]);
+            modeRemap[origIdx] = next;
+            return next;
+        }
+
+        foreach (int idx in keepIndices)
+        {
+            if (idx < 0 || idx >= snapshot.Paths.Length)
+                continue;
+            var p = snapshot.Paths[idx];
+            p.sourceInfo.Anonymous.modeInfoIdx = RemapMode(p.sourceInfo.Anonymous.modeInfoIdx);
+            p.targetInfo.Anonymous.modeInfoIdx = RemapMode(p.targetInfo.Anonymous.modeInfoIdx);
+            newPaths.Add(p);
+        }
+
+        return (newPaths.ToArray(), newModes.ToArray());
+    }
+
+    public static List<DisplayEntry> Enumerate(bool activeOnly)
+        => EnumerateRaw(activeOnly ? QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS : QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
+
+    internal static List<DisplayEntry> EnumerateRaw(QUERY_DISPLAY_CONFIG_FLAGS flags)
+        => QuerySnapshot(flags).Displays.ToList();
 
     internal static (int ValidateCode, int ApplyCode) ValidateAndApply(
         DISPLAYCONFIG_PATH_INFO[] paths,
@@ -157,19 +202,17 @@ public static unsafe class DisplayTopology
         BuildExtendTopologyWithTargetMode(
             DISPLAYCONFIG_PATH_INFO[] basePaths,
             DISPLAYCONFIG_MODE_INFO[] baseModes,
+            DisplaySnapshot allSnapshot,
             Func<DisplayEntry, bool> matchTarget,
             string side,
             uint width,
             uint height,
             uint hz)
     {
-        var allEntries = EnumerateRaw(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
-        var (allPaths, _) = QueryRaw(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
-
         var usedAdapterSources = new HashSet<(long, int, uint)>(
             basePaths.Select(p => ((long)p.sourceInfo.adapterId.LowPart, p.sourceInfo.adapterId.HighPart, p.sourceInfo.id)));
 
-        var target = allEntries
+        var target = allSnapshot.Displays
             .Where(matchTarget)
             .OrderByDescending(c => c.IsActive)
             .ThenByDescending(c => c.TargetAvailable)
@@ -196,7 +239,7 @@ public static unsafe class DisplayTopology
 
         var newPaths = new List<DISPLAYCONFIG_PATH_INFO>(basePaths);
         var newModes = new List<DISPLAYCONFIG_MODE_INFO>(baseModes);
-        var path = allPaths[target.PathIndex];
+        var path = allSnapshot.Paths[target.PathIndex];
         path.flags = PathActiveFlag;
         path.targetInfo.scaling = DISPLAYCONFIG_SCALING.DISPLAYCONFIG_SCALING_IDENTITY;
         path.targetInfo.rotation = DISPLAYCONFIG_ROTATION.DISPLAYCONFIG_ROTATION_IDENTITY;

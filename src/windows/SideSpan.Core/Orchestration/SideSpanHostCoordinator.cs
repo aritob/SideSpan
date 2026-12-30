@@ -27,18 +27,22 @@ public sealed record CoordinatorOptions(
     uint Height = 1600,
     uint RefreshHz = 60,
     TimeSpan? VddPollInterval = null,
+    TimeSpan? GuidVerifyTimeout = null,
     string? CachedVddMonitorPath = null,
     string? CachedVddSunshineOutputName = null,
     Action<string, string>? OnVddGuidResolved = null);
 
 /// <summary>
-/// Central orchestration state machine enforcing all 6 Phase 1 invariants:
-/// 1) P0 gate: ack(vddActive:true, streamReady:true) ONLY AFTER VDD enabled + marker written + Sunshine started for active VDD.
-/// 2) P0 patrol: periodic 500ms VDD liveness check -> broadcast vdd_lost x3, stop Sunshine, semantic restore, delete marker.
-/// 3) P0 teardown order: stop Sunshine BEFORE deactivating VDD on bye/sleep/timeout/manual restore.
-/// 4) P1 crash hook: UnexpectedExit on Sunshine immediately pushes vdd_lost("sunshine_exited") and restores display.
-/// 5) P1 crash recovery: heals stale semantic recovery markers on StartAsync().
-/// 6) Thread safety: serializes all lifecycle transitions with SemaphoreSlim.
+/// Central orchestration state machine enforcing all Phase 1 + PLAN019 invariants:
+/// 1) P0-01 anti-leak gate: ack(vddActive:true, streamReady:true) ONLY AFTER VDD active is re-verified AND
+///    private Sunshine's CURRENT launch log slice explicitly proves the bound `{GUID}` matches the live VDD.
+///    NEVER falls back to raw GDI names like \\.\DISPLAY19.
+/// 2) P0 patrol: periodic 500ms VDD liveness check -> broadcast vdd_lost, stop Sunshine, restore display.
+/// 3) P0 teardown order: clear _vddActive before restore (no patrol race), stop Sunshine BEFORE deactivating VDD,
+///    keep recovery marker on disk if restore fails.
+/// 4) P1-07/FB-007: ownership-aware multi-monitor restore and orphan VDD cleanup when no marker exists.
+/// 5) P1 crash hook: UnexpectedExit on Sunshine immediately pushes vdd_lost("sunshine_exited") and restores display.
+/// 6) P1 crash recovery: heals stale semantic recovery markers on StartAsync().
 /// </summary>
 public sealed class SideSpanHostCoordinator : IDisposable
 {
@@ -56,6 +60,8 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private string? _cachedMonitorPath;
     private string? _cachedOutputGuid;
     private long _lastHeartbeatSeq;
+    private string? _lastHeartbeatSessionId;
+    private string? _suppressedSessionId;
     private CancellationTokenSource? _patrolCts;
     private Task? _patrolTask;
     private Task? _activationTask;
@@ -103,7 +109,6 @@ public sealed class SideSpanHostCoordinator : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        // Invariant #4: heal any stale semantic marker left behind by a previous crashed run.
         var recovered = _displayManager.RecoverStaleMarkerIfAny();
         if (recovered != null)
             _logger?.Info("Coordinator", $"Startup stale recovery ok={recovered.Success} msg={recovered.Message}");
@@ -133,26 +138,57 @@ public sealed class SideSpanHostCoordinator : IDisposable
             _patrolTask = null;
         }
 
-        await TeardownSessionAsync("host_stopping", broadcastVddLost: _vddActive, ct);
+        _ = await TeardownSessionAsync("host_stopping", broadcastVddLost: _vddActive, allowOrphanCleanup: false, ct);
         SetState(HostState.Idle, "coordinator_stopped");
     }
 
-    public Task RestorePrimaryAsync(CancellationToken ct = default)
-        => TeardownSessionAsync("manual_restore", broadcastVddLost: _vddActive, ct);
+    public Task<DisplayRestoreResult> RestorePrimaryAsync(CancellationToken ct = default)
+        => TeardownSessionAsync("manual_restore", broadcastVddLost: _vddActive, allowOrphanCleanup: true, ct);
+
+    /// <summary>
+    /// Bounded synchronous teardown invoked from Windows shutdown/logoff hooks (WM_QUERYENDSESSION/WM_ENDSESSION/SessionEnding).
+    /// </summary>
+    public void EmergencyShutdownRestore(TimeSpan timeout)
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(timeout);
+            _ = TeardownSessionAsync("system_shutdown", broadcastVddLost: false, allowOrphanCleanup: false, cts.Token)
+                .Wait(timeout);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn("Coordinator", $"Emergency shutdown restore warning: {ex.Message}");
+        }
+    }
 
     public Task EnsurePairingHostReadyAsync(CancellationToken ct = default)
         => _streamHost.EnsureStartedForPairingAsync(ct);
 
-    /// <summary>
-    /// Non-blocking heartbeat handler: NEVER stalls the UDP receive loop waiting for VDD + Sunshine cold start.
-    /// Returns ack(vddActive, streamReady:false) immediately while background activation runs, preventing
-    /// slow Sunshine startup (&gt;4s) from triggering our own heartbeat timeout watchdog.
-    /// </summary>
     private Task<HeartbeatAckPayload?> OnHeartbeatReceivedAsync(HeartbeatMessageEvent evt)
     {
         Interlocked.Exchange(ref _lastHeartbeatSeq, evt.Packet.Seq);
+        string? sid = evt.Packet.SessionId;
+        if (!string.IsNullOrWhiteSpace(sid))
+            Volatile.Write(ref _lastHeartbeatSessionId, sid);
+
         if (!evt.Packet.WantStream)
             return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: IsVddActive, streamReady: IsStreamReady));
+
+        // Suppress trailing in-flight heartbeats from a session that was just manually restored.
+        // A deliberate reconnect from Mac generates a brand-new sessionId UUID and proceeds immediately.
+        string? suppressed = Volatile.Read(ref _suppressedSessionId);
+        if (!string.IsNullOrEmpty(suppressed))
+        {
+            if (string.Equals(suppressed, sid, StringComparison.Ordinal))
+            {
+                return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: false, streamReady: false));
+            }
+            if (!string.IsNullOrWhiteSpace(sid))
+            {
+                Volatile.Write(ref _suppressedSessionId, null);
+            }
+        }
 
         if (evt.Packet.Width.HasValue && evt.Packet.Height.HasValue)
         {
@@ -169,18 +205,22 @@ public sealed class SideSpanHostCoordinator : IDisposable
         {
             if (_activationTask == null || _activationTask.IsCompleted)
             {
-                _activationTask = Task.Run(ActivateSessionBackgroundAsync);
+                _activationTask = Task.Run(() => ActivateSessionBackgroundAsync(sid));
             }
         }
 
         return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: IsVddActive, streamReady: false));
     }
 
-    private async Task ActivateSessionBackgroundAsync()
+    private async Task ActivateSessionBackgroundAsync(string? triggerSessionId)
     {
         await _transitionLock.WaitAsync();
         try
         {
+            string? suppressed = Volatile.Read(ref _suppressedSessionId);
+            if (!string.IsNullOrEmpty(suppressed) && string.Equals(suppressed, triggerSessionId, StringComparison.Ordinal))
+                return;
+
             if (IsVddActive && IsStreamReady && _streamHost.IsRunning)
                 return;
 
@@ -207,81 +247,74 @@ public sealed class SideSpanHostCoordinator : IDisposable
                 return;
             }
 
+            // Capture in-memory recovery marker immediately (uses pre-activation snapshot if provided).
+            var marker = enableRes.PreActivationMarker
+                ?? _displayManager.CreateMarkerForTarget(enableRes.TargetEntry, sunshineManaged: true, sunshinePid: null);
+            _activeMarker = marker;
+            TryPersistMarkerBestEffort(marker);
+
             _activeTargetPath = enableRes.TargetEntry.MonitorDevicePath;
             _activeWidth = (int)enableRes.TargetEntry.Width;
             _activeHeight = (int)enableRes.TargetEntry.Height;
             _activeFps = enableRes.TargetEntry.RefreshHz > 0 ? (int)Math.Round(enableRes.TargetEntry.RefreshHz) : (int)enableOpts.RefreshHz;
             Volatile.Write(ref _vddActive, true);
 
-            // Persist semantic crash recovery marker (ZERO raw AdapterLuid bytes!)
-            var marker = _displayManager.CreateMarkerForTarget(enableRes.TargetEntry, sunshineManaged: true, sunshinePid: null);
-            _displayManager.WriteRecoveryMarker(marker);
-            _activeMarker = marker;
-
-            // Prefer explicit override -> persisted cache matching MonitorDevicePath -> log JSON lookup -> GDI fallback
-            string? cachedMatch = null;
-            if (!string.IsNullOrWhiteSpace(_cachedMonitorPath)
+            // P0-01: Choose initial GUID ONLY from explicit override or cached GUID matching MonitorDevicePath.
+            // NEVER pass a GDI display name (e.g. \\.\DISPLAY19) to Sunshine.
+            string? explicitGuid = SunshineOutputResolver.IsGuidDeviceId(_options.SunshineOutputName)
+                ? _options.SunshineOutputName!.Trim()
+                : null;
+            string? cachedGuid = null;
+            if (explicitGuid == null
+                && !string.IsNullOrWhiteSpace(_cachedMonitorPath)
                 && string.Equals(_cachedMonitorPath, enableRes.TargetEntry.MonitorDevicePath, StringComparison.OrdinalIgnoreCase)
                 && SunshineOutputResolver.IsGuidDeviceId(_cachedOutputGuid))
             {
-                cachedMatch = _cachedOutputGuid;
+                cachedGuid = _cachedOutputGuid!.Trim();
             }
 
-            string? resolvedOutput = SunshineOutputResolver.ResolveForActiveVirtualDisplay(
-                enableRes.TargetEntry,
-                _streamHost.SunshineLogPath,
-                _options.SunshineOutputName ?? cachedMatch);
-            await _streamHost.EnsureStartedForActiveVddAsync(resolvedOutput);
+            string? initialGuid = explicitGuid ?? cachedGuid;
+            await _streamHost.EnsureStartedForActiveVddAsync(initialGuid);
             if (!_streamHost.IsRunning)
             {
                 _logger?.Error("Coordinator", "Private Sunshine did not stay running after activation; rolling back VDD.");
-                await TeardownUnlockedAsync("sunshine_start_failed", broadcastVddLost: false, CancellationToken.None);
+                await TeardownUnlockedAsync("sunshine_start_failed", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None);
                 SetState(HostState.Faulted, "sunshine_start_failed");
                 return;
             }
 
-            // Sunshine 2026+ requires the display's {GUID} device_id; GDI names like \\.\DISPLAY19
-            // silently fall back to the primary monitor. If no explicit override was set, verify
-            // against Sunshine's freshly logged device_id JSON and rebind once if needed.
-            if (string.IsNullOrWhiteSpace(_options.SunshineOutputName))
-            {
-                string? freshGuid = await WaitForSunshineGuidAsync(
-                    enableRes.TargetEntry.SourceGdiName,
-                    _streamHost.SunshineLogPath,
-                    TimeSpan.FromSeconds(2));
-                if (SunshineOutputResolver.IsGuidDeviceId(freshGuid))
-                {
-                    if (!string.Equals(freshGuid, _cachedOutputGuid, StringComparison.OrdinalIgnoreCase) ||
-                        !string.Equals(enableRes.TargetEntry.MonitorDevicePath, _cachedMonitorPath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _cachedMonitorPath = enableRes.TargetEntry.MonitorDevicePath;
-                        _cachedOutputGuid = freshGuid;
-                        _options.OnVddGuidResolved?.Invoke(enableRes.TargetEntry.MonitorDevicePath, freshGuid!);
-                    }
+            // Update marker with verified private Sunshine PID / full path / start time (P1-08).
+            marker = UpdateMarkerWithStreamHost(marker);
+            _activeMarker = marker;
+            TryPersistMarkerBestEffort(marker);
 
-                    if (!string.Equals(freshGuid, resolvedOutput, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _logger?.Info("Coordinator", $"Rebinding private Sunshine output_name {resolvedOutput ?? "auto"} -> {freshGuid} ({enableRes.TargetEntry.SourceGdiName}).");
-                        await _streamHost.EnsureStartedForActiveVddAsync(freshGuid);
-                        if (!_streamHost.IsRunning)
-                        {
-                            _logger?.Error("Coordinator", "Private Sunshine did not stay running after GUID rebind; rolling back VDD.");
-                            await TeardownUnlockedAsync("sunshine_rebind_failed", broadcastVddLost: false, CancellationToken.None);
-                            SetState(HostState.Faulted, "sunshine_rebind_failed");
-                            return;
-                        }
-                    }
-                }
+            // P0-01 HARD GATE: Strictly verify from THIS launch's incremental log slice that Sunshine
+            // enumerated and bound the live virtual display's `{GUID}`.
+            var verifyTimeout = _options.GuidVerifyTimeout ?? TimeSpan.FromSeconds(5);
+            string? verifiedGuid = await VerifyOrRebindGuidAsync(
+                enableRes.TargetEntry,
+                initialGuid,
+                allowRebind: explicitGuid == null,
+                verifyTimeout);
+
+            if (!SunshineOutputResolver.IsGuidDeviceId(verifiedGuid))
+            {
+                _logger?.Error("Coordinator", $"P0-01 HARD GATE blocked streamReady: could not verify live VDD GUID for '{enableRes.TargetEntry.SourceGdiName}' in current Sunshine launch log slice. Rolling back VDD.");
+                await TeardownUnlockedAsync("vdd_guid_unverified", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None);
+                SetState(HostState.Faulted, "vdd_guid_unverified");
+                return;
             }
 
-            marker = marker with { SunshinePid = _streamHost.ProcessId };
-            _displayManager.WriteRecoveryMarker(marker);
+            // Update marker again in case Sunshine restarted during GUID rebind.
+            marker = UpdateMarkerWithStreamHost(marker);
             _activeMarker = marker;
+            TryPersistMarkerBestEffort(marker);
+
+            _logger?.Info("Coordinator", $"P0-01 verified VDD GUID {verifiedGuid} for {enableRes.TargetEntry.SourceGdiName} in current launch log slice (offset={_streamHost.CurrentLaunchLogOffset}).");
 
             Volatile.Write(ref _streamReady, true);
             SetState(HostState.Streaming, "vdd_and_sunshine_ready");
 
-            // Push ready ack immediately instead of making Mac wait up to 1s for the next heartbeat tick
             await _heartbeat.PushAckToActivePeerAsync(
                 BuildAck(Interlocked.Read(ref _lastHeartbeatSeq), vddActive: true, streamReady: true));
         }
@@ -290,7 +323,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             _logger?.Error("Coordinator", "Activation failed; rolling back VDD if active.", ex);
             if (IsVddActive || _activeMarker != null || _streamHost.IsRunning)
             {
-                try { await TeardownUnlockedAsync("activation_failed", broadcastVddLost: false, CancellationToken.None); }
+                try { await TeardownUnlockedAsync("activation_failed", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None); }
                 catch (Exception rbEx) { _logger?.Error("Coordinator", "Rollback during activation failure failed", rbEx); }
             }
             Volatile.Write(ref _vddActive, false);
@@ -303,15 +336,60 @@ public sealed class SideSpanHostCoordinator : IDisposable
         }
     }
 
-    private static async Task<string?> WaitForSunshineGuidAsync(string gdiName, string? logPath, TimeSpan timeout)
+    private async Task<string?> VerifyOrRebindGuidAsync(
+        DisplayEntry targetEntry,
+        string? initialGuid,
+        bool allowRebind,
+        TimeSpan timeout)
     {
-        if (string.IsNullOrWhiteSpace(logPath) || string.IsNullOrWhiteSpace(gdiName))
+        string gdiName = targetEntry.SourceGdiName;
+        if (string.IsNullOrWhiteSpace(gdiName) || string.IsNullOrWhiteSpace(_streamHost.SunshineLogPath))
             return null;
 
+        long firstOffset = _streamHost.CurrentLaunchLogOffset;
+        if (SunshineOutputResolver.IsGuidDeviceId(initialGuid))
+        {
+            string? verifiedFirst = await WaitForVerifiedGuidAsync(
+                _streamHost.SunshineLogPath, firstOffset, gdiName, initialGuid!, timeout);
+            if (SunshineOutputResolver.IsGuidDeviceId(verifiedFirst))
+                return verifiedFirst;
+
+            if (!allowRebind)
+                return null;
+
+            _logger?.Warn("Coordinator", $"Initial GUID {initialGuid} did not match '{gdiName}' in current launch log slice; checking for fresh GUID to rebind.");
+        }
+
+        // Resolve fresh GUID strictly from THIS launch's log slice.
+        string? freshGuid = await WaitForFreshGuidInSliceAsync(_streamHost.SunshineLogPath, firstOffset, gdiName, timeout);
+        if (!SunshineOutputResolver.IsGuidDeviceId(freshGuid))
+            return null;
+
+        // Persist fresh GUID cache before rebinding.
+        if (!string.Equals(freshGuid, _cachedOutputGuid, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(targetEntry.MonitorDevicePath, _cachedMonitorPath, StringComparison.OrdinalIgnoreCase))
+        {
+            _cachedMonitorPath = targetEntry.MonitorDevicePath;
+            _cachedOutputGuid = freshGuid;
+            _options.OnVddGuidResolved?.Invoke(targetEntry.MonitorDevicePath, freshGuid!);
+        }
+
+        // Restart private Sunshine bound explicitly to freshGuid, then re-verify in the NEW launch's log slice!
+        _logger?.Info("Coordinator", $"Binding private Sunshine output_name {initialGuid ?? "discover"} -> {freshGuid} ({gdiName}) and re-verifying.");
+        await _streamHost.EnsureStartedForActiveVddAsync(freshGuid);
+        if (!_streamHost.IsRunning)
+            return null;
+
+        long secondOffset = _streamHost.CurrentLaunchLogOffset;
+        return await WaitForVerifiedGuidAsync(_streamHost.SunshineLogPath, secondOffset, gdiName, freshGuid!, timeout);
+    }
+
+    private static async Task<string?> WaitForFreshGuidInSliceAsync(string logPath, long startOffset, string gdiName, TimeSpan timeout)
+    {
         var deadline = DateTime.UtcNow + timeout;
         while (true)
         {
-            string? guid = SunshineOutputResolver.TryResolveGuidFromLog(logPath, gdiName);
+            string? guid = SunshineOutputResolver.TryResolveGuidFromLogSlice(logPath, startOffset, gdiName);
             if (SunshineOutputResolver.IsGuidDeviceId(guid))
                 return guid;
             if (DateTime.UtcNow >= deadline)
@@ -320,14 +398,48 @@ public sealed class SideSpanHostCoordinator : IDisposable
         }
     }
 
+    private static async Task<string?> WaitForVerifiedGuidAsync(
+        string logPath, long startOffset, string gdiName, string expectedGuid, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            string? verified = SunshineOutputResolver.TryVerifyBoundGuidInLogSlice(logPath, startOffset, gdiName, expectedGuid);
+            if (SunshineOutputResolver.IsGuidDeviceId(verified))
+                return verified;
+            if (DateTime.UtcNow >= deadline)
+                return null;
+            await Task.Delay(100);
+        }
+    }
+
+    private RecoveryMarker UpdateMarkerWithStreamHost(RecoveryMarker marker) => marker with
+    {
+        SunshinePid = _streamHost.ProcessId,
+        PrivateSunshineExePath = _streamHost.CurrentExePath,
+        PrivateSunshineStartTimeUtc = _streamHost.CurrentStartTimeUtc
+    };
+
+    private void TryPersistMarkerBestEffort(RecoveryMarker marker)
+    {
+        try
+        {
+            _displayManager.WriteRecoveryMarker(marker);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn("Coordinator", $"Failed to persist recovery marker (in-memory marker still retained): {ex.Message}");
+        }
+    }
+
     private Task OnByeReceivedAsync(HeartbeatMessageEvent evt)
-        => TeardownSessionAsync("mac_bye", broadcastVddLost: false, CancellationToken.None);
+        => TeardownSessionAsync("mac_bye", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None);
 
     private Task OnSleepReceivedAsync(HeartbeatMessageEvent evt)
-        => TeardownSessionAsync("mac_sleep", broadcastVddLost: false, CancellationToken.None);
+        => TeardownSessionAsync("mac_sleep", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None);
 
     private Task OnHeartbeatTimedOutAsync(TimeSpan elapsed)
-        => TeardownSessionAsync($"heartbeat_timeout_{elapsed.TotalMilliseconds:F0}ms", broadcastVddLost: false, CancellationToken.None);
+        => TeardownSessionAsync($"heartbeat_timeout_{elapsed.TotalMilliseconds:F0}ms", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None);
 
     private void OnSunshineUnexpectedExit(object? sender, int? exitPid)
     {
@@ -338,7 +450,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         {
             try
             {
-                await TeardownSessionAsync("sunshine_exited", broadcastVddLost: true, CancellationToken.None);
+                _ = await TeardownSessionAsync("sunshine_exited", broadcastVddLost: true, allowOrphanCleanup: false, CancellationToken.None);
             }
             catch (Exception ex)
             {
@@ -377,17 +489,18 @@ public sealed class SideSpanHostCoordinator : IDisposable
             if (!stillActive)
             {
                 _logger?.Warn("Coordinator", $"VDD vanished unexpectedly (path={_activeTargetPath})! Pushing vdd_lost and tearing down.");
-                await TeardownSessionAsync("display_gone", broadcastVddLost: true, ct);
+                _ = await TeardownSessionAsync("display_gone", broadcastVddLost: true, allowOrphanCleanup: false, ct);
             }
         }
     }
 
-    private async Task TeardownSessionAsync(string reason, bool broadcastVddLost, CancellationToken ct)
+    private async Task<DisplayRestoreResult> TeardownSessionAsync(
+        string reason, bool broadcastVddLost, bool allowOrphanCleanup, CancellationToken ct)
     {
         await _transitionLock.WaitAsync(ct);
         try
         {
-            await TeardownUnlockedAsync(reason, broadcastVddLost, ct);
+            return await TeardownUnlockedAsync(reason, broadcastVddLost, allowOrphanCleanup, ct);
         }
         finally
         {
@@ -395,39 +508,73 @@ public sealed class SideSpanHostCoordinator : IDisposable
         }
     }
 
-    private async Task TeardownUnlockedAsync(string reason, bool broadcastVddLost, CancellationToken ct)
+    private async Task<DisplayRestoreResult> TeardownUnlockedAsync(
+        string reason, bool broadcastVddLost, bool allowOrphanCleanup, CancellationToken ct)
     {
-        bool hadWork = IsVddActive || IsStreamReady || _activeMarker != null || _streamHost.IsRunning;
-        if (!hadWork)
-            return;
+        bool hadSessionWork = IsVddActive || IsStreamReady || _activeMarker != null || _streamHost.IsRunning;
+        if (!hadSessionWork)
+        {
+            if (allowOrphanCleanup)
+            {
+                var orphanRes = _displayManager.TryDeactivateOrphanVirtualDisplay(_options.MatchSubstring, rescueWindows: true);
+                if (orphanRes.Status == DisplayRestoreStatus.OrphanVddDeactivated)
+                    SetState(HostState.WaitingForMac, $"recovered:{reason}:orphan");
+                return orphanRes;
+            }
+            return new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "当前未检测到启用中的虚拟副屏，无需恢复。", 0, false);
+        }
 
         SetState(HostState.Recovering, reason);
         Volatile.Write(ref _streamReady, false);
+
+        if (reason == "manual_restore")
+        {
+            string? lastSid = Volatile.Read(ref _lastHeartbeatSessionId);
+            if (!string.IsNullOrWhiteSpace(lastSid))
+                Volatile.Write(ref _suppressedSessionId, lastSid);
+        }
 
         if (broadcastVddLost)
         {
             await _heartbeat.BroadcastVddLostAsync(reason, ct);
         }
 
-        // Invariant #2: stop Sunshine BEFORE deactivating VDD so next reconnect re-binds cleanly!
+        // Stop Sunshine BEFORE deactivating VDD so next reconnect re-binds cleanly!
         await _streamHost.StopAsync(graceful: reason is "mac_bye" or "mac_sleep" or "manual_restore", ct);
 
+        // Clear _vddActive BEFORE RestoreFromMarker to eliminate VddPatrolLoopAsync race logging false "VDD vanished unexpectedly".
+        Volatile.Write(ref _vddActive, false);
+
+        DisplayRestoreResult restoreResult;
         if (_activeMarker != null)
         {
             var res = _displayManager.RestoreFromMarker(_activeMarker, rescueWindows: true);
+            restoreResult = res.ToRestoreResult();
             if (res.Success)
+            {
                 _displayManager.DeleteRecoveryMarker();
+                _activeMarker = null;
+            }
             else
-                _logger?.Error("Coordinator", $"Semantic restore failed during '{reason}': {res.Message}");
-            _activeMarker = null;
+            {
+                _logger?.Error("Coordinator", $"Semantic restore failed during '{reason}'; keeping marker for retry: {res.Message}");
+            }
+        }
+        else if (allowOrphanCleanup)
+        {
+            restoreResult = _displayManager.TryDeactivateOrphanVirtualDisplay(_options.MatchSubstring, rescueWindows: true);
+        }
+        else
+        {
+            restoreResult = new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "无会话显示标记，已停止串流。", 0, false);
         }
 
-        Volatile.Write(ref _vddActive, false);
         _activeTargetPath = null;
         _activeWidth = null;
         _activeHeight = null;
         _activeFps = null;
-        SetState(HostState.WaitingForMac, $"recovered:{reason}");
+        SetState(restoreResult.IsOk ? HostState.WaitingForMac : HostState.Faulted, $"recovered:{reason}:{restoreResult.Status}");
+        return restoreResult;
     }
 
     private HeartbeatAckPayload BuildAck(long seq, bool vddActive, bool streamReady) => new(

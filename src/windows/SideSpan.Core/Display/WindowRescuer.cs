@@ -24,13 +24,21 @@ public static unsafe class WindowRescuer
     {
         public required List<RECT> ActiveWorkAreas { get; init; }
         public required RECT PrimaryWorkArea { get; init; }
+        public RECT? TargetMonitorRect { get; init; }
         public required bool DryRun { get; init; }
         public required nint ShellWindow { get; init; }
         public required nint DesktopWindow { get; init; }
         public List<RescuedWindow> Rescued { get; } = [];
     }
 
+    public static List<RescuedWindow> RescueWindowsOnMonitorRect(
+        int left, int top, int right, int bottom, bool dryRun = false)
+        => RescueCore(targetRect: new RECT { left = left, top = top, right = right, bottom = bottom }, dryRun);
+
     public static List<RescuedWindow> RescueOffscreenWindows(bool dryRun = false)
+        => RescueCore(targetRect: null, dryRun);
+
+    private static List<RescuedWindow> RescueCore(RECT? targetRect, bool dryRun)
     {
         var monHandle = GCHandle.Alloc(new MonitorCollector());
         MonitorCollector collector;
@@ -51,6 +59,7 @@ public static unsafe class WindowRescuer
         {
             ActiveWorkAreas = collector.WorkAreas,
             PrimaryWorkArea = collector.HasPrimary ? collector.PrimaryWorkArea : collector.WorkAreas[0],
+            TargetMonitorRect = targetRect,
             DryRun = dryRun,
             ShellWindow = PInvoke.GetShellWindow(),
             DesktopWindow = PInvoke.GetDesktopWindow()
@@ -123,8 +132,15 @@ public static unsafe class WindowRescuer
             rect = wp.rcNormalPosition;
             rectSource = "rcNormalPosition";
 
-            if (IsVisibleOnAnyWorkArea(rect, ctx.ActiveWorkAreas))
+            if (ctx.TargetMonitorRect.HasValue)
+            {
+                if (!OverlapsRect(rect, ctx.TargetMonitorRect.Value))
+                    return true;
+            }
+            else if (IsVisibleOnAnyWorkArea(rect, ctx.ActiveWorkAreas))
+            {
                 return true;
+            }
         }
         else
         {
@@ -135,8 +151,15 @@ public static unsafe class WindowRescuer
             else
                 return true;
 
-            if (IsVisibleOnAnyWorkArea(rect, ctx.ActiveWorkAreas))
+            if (ctx.TargetMonitorRect.HasValue)
+            {
+                if (!OverlapsRect(rect, ctx.TargetMonitorRect.Value))
+                    return true;
+            }
+            else if (IsVisibleOnAnyWorkArea(rect, ctx.ActiveWorkAreas))
+            {
                 return true;
+            }
         }
 
         int width = rect.right - rect.left;
@@ -183,13 +206,18 @@ public static unsafe class WindowRescuer
         return true;
     }
 
+    private static bool OverlapsRect(RECT rect, RECT target)
+    {
+        int ix = Math.Min(rect.right, target.right) - Math.Max(rect.left, target.left);
+        int iy = Math.Min(rect.bottom, target.bottom) - Math.Max(rect.top, target.top);
+        return ix >= 48 && iy >= 32;
+    }
+
     private static bool IsVisibleOnAnyWorkArea(RECT rect, List<RECT> workAreas)
     {
         foreach (var wa in workAreas)
         {
-            int ix = Math.Min(rect.right, wa.right) - Math.Max(rect.left, wa.left);
-            int iy = Math.Min(rect.bottom, wa.bottom) - Math.Max(rect.top, wa.top);
-            if (ix >= 48 && iy >= 32)
+            if (OverlapsRect(rect, wa))
                 return true;
         }
         return false;

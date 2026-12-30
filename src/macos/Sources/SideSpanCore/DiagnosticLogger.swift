@@ -1,13 +1,19 @@
 import Foundation
 
-/// Automatically strips secrets (private key PEM blocks, PINs, riKey, auth headers, passwords) from diagnostic logs.
+/// Automatically strips secrets (PEM blocks, auth headers, JSON credentials, quoted/unquoted key=value secrets)
+/// from diagnostic logs. Rules are aligned with Windows DiagnosticLogger.cs (B1).
 public enum LogRedactor {
+    private static let jsonSecretKeys = "password|newPassword|confirmNewPassword|currentPassword|pass|pin|riKey|aesKey|salt|clientSecret|clientSignature|serverSignature|cakey|privateKey|private_key|api_key|apiKey|secret|token|authorization|pairing_id"
+    private static let kvSecretKeys = "password|newPassword|confirmNewPassword|currentPassword|pass|pin|riKey|aesKey|salt|clientSecret|clientSignature|serverSignature|cakey|privateKey|private_key|api_key|apiKey|secret|token|pairing_id"
+
     private static let patterns: [(NSRegularExpression, String)] = {
         let specs: [(String, String)] = [
-            (#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#, "[REDACTED_PEM_BLOCK]"),
+            (#"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----"#, "[REDACTED_PEM_BLOCK]"),
             (#"(Authorization\s*:\s*(?:Basic|Bearer)\s+)[^\r\n]+"#, "$1[REDACTED]"),
-            (#"(""(?:password|pin|riKey|privateKey|cakey|secret|token)""\s*:\s*)""(?:\\.|[^""\\])*"""#, "$1\"[REDACTED]\""),
-            (#"\b((?:password|pin|rikey|riKey|private_?key|cakey|token)\s*[=:]\s*)[^\s&,;"']+"#, "$1[REDACTED]")
+            ("(\"(?:\(jsonSecretKeys))\"\\s*:\\s*)\"(?:\\\\.|[^\"\\\\])*\"", "$1\"[REDACTED]\""),
+            ("\\b((?:\(kvSecretKeys))\\s*[=:]\\s*)\"(?:\\\\.|[^\"\\\\])*\"", "$1\"[REDACTED]\""),
+            ("\\b((?:\(kvSecretKeys))\\s*[=:]\\s*)'(?:\\\\.|[^'\\\\])*'", "$1'[REDACTED]'"),
+            ("\\b((?:\(kvSecretKeys))\\s*[=:]\\s*)[^\\s&,;\"']+", "$1[REDACTED]")
         ]
         return specs.compactMap { pat, rep in
             guard let rx = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }
