@@ -32,6 +32,7 @@
 - **自动化测试**：Windows `SideSpan.Core.Tests` **`66/66`** 全部通过（0 警告 0 错误）；macOS `SideSpanCoreTests` **`68/68`** 全部通过（`-warnings-as-errors`）。
 
 ### 已知说明
+- 当前 macOS 接收端**仅提供 Intel（`x86_64`，macOS 13+）原生版本**，暂不支持 Apple Silicon（M 芯片）原生运行（Rosetta 2 未实机验证）；原生 `Universal2` 通用构建规划于 `v1.3.0` 推出。
 - macOS 静态链接的预编译 `OpenSSL 3.5`（`libcrypto.a`）仍保留构建期 `OPENSSLDIR` 路径字符串；自研 Swift/C 代码已通过前缀映射与 `strip -x` 实现零路径泄露。
 
 ## v1.1.0（2026-12-30）
@@ -57,7 +58,7 @@
 
 ## v1.0.0（2026-12-29）
 
-SideSpan 首个正式开源版本（GNU GPL-3.0），通过一根千兆网线把旧 Intel MacBook 变成 Windows 的低延迟原生拓展屏。
+SideSpan 首个正式开源版本（GNU GPL-3.0），通过网线，使 Mac 成为 Windows 的低延迟拓展屏。
 
 ### Windows 主机端（`SideSpan.Host` / `SideSpan.Core`）
 - **真 WinUI 3 原生桌面应用**：基于 `Microsoft.WindowsAppSDK.WinUI 1.8.260803003` 构建（`MicaBackdrop` 材质、40 px 扩展标题栏、深/浅/跟随系统主题同步、左侧 3 页 `NavigationView`「主页 / 安装 Mac 端 / 维护与诊断」、标准 Win11 圆角 `ContentDialog` 配对与卸载确认弹窗、纯 Win32 `Shell_NotifyIconW` 托盘与原生 `MenuFlyout` 托盘菜单、单实例唤醒、可选开机自启动），配备双端统一的纯扁平经典系统蓝 `#0078D4` 双屏连接图标。

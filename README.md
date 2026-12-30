@@ -7,7 +7,10 @@
 ![macOS 13+ Intel](https://img.shields.io/badge/macOS-13%2B%20x86__64-0078D4)
 [![GPL-3.0 License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
-**v1.1.1 下载**：[Windows 安装包](https://github.com/aritob/SideSpan/releases/download/v1.1.1/SideSpan-Setup-1.1.1-x64.exe) · [Windows 便携包](https://github.com/aritob/SideSpan/releases/download/v1.1.1/SideSpan-Portable-1.1.1-win-x64.zip) · [macOS DMG](https://github.com/aritob/SideSpan/releases/download/v1.1.1/SideSpan-1.1.1-x86_64.dmg) · [SHA-256 校验清单](https://github.com/aritob/SideSpan/releases/download/v1.1.1/SHA256SUMS.txt) · [全部发布版本](https://github.com/aritob/SideSpan/releases)
+**v1.1.1 下载**：[Windows 安装包](https://github.com/aritob/SideSpan/releases/download/v1.1.1/SideSpan-Setup-1.1.1-x64.exe) · [Windows 便携包](https://github.com/aritob/SideSpan/releases/download/v1.1.1/SideSpan-Portable-1.1.1-win-x64.zip) · [macOS DMG（Intel x86_64）](https://github.com/aritob/SideSpan/releases/download/v1.1.1/SideSpan-1.1.1-x86_64.dmg) · [SHA-256 校验清单](https://github.com/aritob/SideSpan/releases/download/v1.1.1/SHA256SUMS.txt) · [全部发布版本](https://github.com/aritob/SideSpan/releases)
+
+> [!NOTE]
+> **平台支持说明**：当前 macOS 接收端**仅提供 Intel（`x86_64`，macOS 13+）原生版本**，暂未提供 Apple Silicon（M1/M2/M3/M4）原生构建（M 芯片经 Rosetta 2 尚未真机验证）。原生 `arm64` / `Universal2` 通用构建已列入后续 `v1.3.0` 路线图。
 
 ---
 
@@ -152,9 +155,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/scripts/build-mac-rele
 
 ## 路线图
 
-- Apple Silicon（`arm64`）与 Universal2 通用 macOS 构建
-- macOS Developer ID 签名与公证
-- 15–30 秒核心操作演示 GIF 与多语言安装向导
+- **`v1.2.0`**：连接会话状态机加固（冷启动自动重连、手动 IP 与 mDNS 统一主机标识、退避重连与合盖唤醒恢复、左右位置即时生效、网卡热插拔全链路联动、APIPA/IPv6 异步直连下载与 Retina 物理像素匹配）
+- **`v1.3.0`**：**Apple Silicon（M 芯片 `arm64`）与 `Universal2` 通用 macOS 构建**（单包原生覆盖 Intel 与 M 系列 Mac）、GitHub Actions 自动化编译测试与可复现构建校验
+- **`v1.4.0`**：视频解码回调性能剖析与优化、全口径丢帧/FPS 与建连分段遥测、防火墙与长尾稳定性打磨
+- **长期项**：macOS Developer ID 签名与公证、15–30 秒核心操作演示 GIF 与英文 README / 多语言安装向导
 
 ## 开源协议与第三方致谢
 
