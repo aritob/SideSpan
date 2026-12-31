@@ -7,7 +7,7 @@
 ![macOS 13+ Intel](https://img.shields.io/badge/macOS-13%2B%20x86__64-0078D4)
 [![GPL-3.0 License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
-**v1.2.0 下载**：[Windows 安装包](https://github.com/aritob/SideSpan/releases/download/v1.2.0/SideSpan-Setup-1.2.0-x64.exe) · [Windows 便携包](https://github.com/aritob/SideSpan/releases/download/v1.2.0/SideSpan-Portable-1.2.0-win-x64.zip) · [macOS DMG（Intel x86_64）](https://github.com/aritob/SideSpan/releases/download/v1.2.0/SideSpan-1.2.0-x86_64.dmg) · [SHA-256 校验清单](https://github.com/aritob/SideSpan/releases/download/v1.2.0/SHA256SUMS.txt) · [全部发布版本](https://github.com/aritob/SideSpan/releases)
+**v1.2.1 下载**：[Windows 安装包](https://github.com/aritob/SideSpan/releases/download/v1.2.1/SideSpan-Setup-1.2.1-x64.exe) · [Windows 便携包](https://github.com/aritob/SideSpan/releases/download/v1.2.1/SideSpan-Portable-1.2.1-win-x64.zip) · [macOS DMG（Intel x86_64）](https://github.com/aritob/SideSpan/releases/download/v1.2.1/SideSpan-1.2.1-x86_64.dmg) · [SHA-256 校验清单](https://github.com/aritob/SideSpan/releases/download/v1.2.1/SHA256SUMS.txt) · [全部发布版本](https://github.com/aritob/SideSpan/releases)
 
 > [!NOTE]
 > **平台支持说明**：当前 macOS 接收端**仅提供 Intel（`x86_64`，macOS 13+）原生版本**，暂未提供 Apple Silicon（M1/M2/M3/M4）原生构建（M 芯片经 Rosetta 2 尚未真机验证）。原生 `arm64` / `Universal2` 通用构建已列入后续 `v1.3.0` 路线图。
@@ -16,7 +16,7 @@
 
 ## 为什么选择 SideSpan？
 
-| 特性 | SideSpan `v1.2.0` | 手动折腾 Sunshine + Moonlight | Duet Display 等商业扩展屏 |
+| 特性 | SideSpan `v1.2.1` | 手动折腾 Sunshine + Moonlight | Duet Display 等商业扩展屏 |
 | --- | --- | --- | --- |
 | **文字锐度与延迟** | 默认 `HEVC 4:4:4 8-bit` + `DisplayImmediately` 零缓冲渲染，有线 RTT 约 **`1 ms`** | 需手动调参，配置易乱 | 视订阅档位与压缩策略而定 |
 | **免手动配 IP** | `IPv6 Link-Local (fe80::)` + 仅限直连有线网卡 mDNS 自动发现 | 需手动配静态 IP 或路由 | 依赖 Bonjour / USB 驱动或账号 |
@@ -61,15 +61,15 @@
 
 ## 极简 3 步上手
 
-从 [GitHub Releases](https://github.com/aritob/SideSpan/releases) 下载最新版 `SideSpan-Setup-1.2.0-x64.exe`（已内置匹配的 macOS DMG，通常只需下载这一个文件；便携使用可选 `SideSpan-Portable-1.2.0-win-x64.zip`）。
+从 [GitHub Releases](https://github.com/aritob/SideSpan/releases) 下载最新版 `SideSpan-Setup-1.2.1-x64.exe`（已内置匹配的 macOS DMG，通常只需下载这一个文件；便携使用可选 `SideSpan-Portable-1.2.1-win-x64.zip`）。
 
 ### 第 1 步：在 Windows 安装并启动
 1. 用一根千兆网线直连 Windows 与 Mac（MacBook 可配 USB-C/雷电千兆有线网卡；**无需手动配置 IP 或网关**，自动走 `IPv6 Link-Local` + mDNS 发现）。
-2. 运行 `SideSpan-Setup-1.2.0-x64.exe`（默认装至 `C:\Program Files\SideSpan`，根目录精简为 `SideSpan.exe` + `runtime\` + 许可证文件）。安装器会自动配置受限入站防火墙规则（`SideSpan-Host-TCP` / `SideSpan-Host-UDP`），并检测是否已安装开源虚拟显示器驱动 **Virtual Display Driver（`MttVDD`，MIT 协议）**；若未安装，请从官方页面获取：<https://github.com/VirtualDrivers/Virtual-Display-Driver>。
+2. 运行 `SideSpan-Setup-1.2.1-x64.exe`（默认装至 `C:\Program Files\SideSpan`，根目录精简为 `SideSpan.exe` + `runtime\` + 许可证文件）。安装器会自动配置受限入站防火墙规则（`SideSpan-Host-TCP` / `SideSpan-Host-UDP`），并检测是否已安装开源虚拟显示器驱动 **Virtual Display Driver（`MttVDD`，MIT 协议）**；若未安装，请从官方页面获取：<https://github.com/VirtualDrivers/Virtual-Display-Driver>。
 3. 启动 **SideSpan**（主窗口 + 系统托盘常驻，可在「通用」一键创建桌面/开始菜单快捷方式，在「关于」手动检查更新或安全卸载）。
 
 ### 第 2 步：在 macOS 安装接收端
-1. 打开 Windows 端左侧 **「安装 Mac 端」**（已自动内置 `3.29 MB` 的 `SideSpan-1.2.0-x86_64.dmg`，免手动找包），点击 **「开启直连下载」**（也可从 GitHub Releases 单独下载 DMG）。
+1. 打开 Windows 端左侧 **「安装 Mac 端」**（已自动内置 `3.30 MB` 的 `SideSpan-1.2.1-x86_64.dmg`，免手动找包），点击 **「开启直连下载」**（也可从 GitHub Releases 单独下载 DMG）。
 2. 在 Mac 的 Safari 中打开页面显示的短地址下载 DMG，打开后将 `SideSpan.app` 拖入 **Applications**（非管理员账户可拖入 `~/Applications`）。
 3. **macOS 首次打开放行**（本开源首发版采用本地 ad-hoc 签名）：如双击提示“无法验证开发者”，在 Finder 中 **右键点击 `SideSpan.app` → 打开 → 打开** 放行一次，并允许「本地网络」权限。启动后程序坞（Dock）与顶部菜单栏均会常驻图标，关闭主窗后点 Dock 图标即可唤回。
 
