@@ -66,10 +66,12 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
     private Task? _v6Task;
     private Task? _watchdogTask;
 
-    private IPEndPoint? _lastPeerV4;
-    private IPEndPoint? _lastPeerV6;
+    private IPEndPoint? _activePeerV4;
+    private IPEndPoint? _activePeerV6;
+    private readonly SemaphoreSlim _dispatch = new(1, 1);
     private readonly object _peerLock = new();
     private long _lastHeartbeatTicks;
+    private string _activeSessionId = "";
     private bool _hasActiveSession;
     private bool _disposed;
 
@@ -201,17 +203,15 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
 
     public async Task BroadcastVddLostAsync(string reason, CancellationToken ct = default)
     {
-        string json = JsonSerializer.Serialize(new { type = "vdd_lost", reason }) + "\n";
-        byte[] bytes = Encoding.UTF8.GetBytes(json);
-
         IPEndPoint? peerV4, peerV6;
+        byte[] bytes;
         lock (_peerLock)
         {
-            peerV4 = _lastPeerV4;
-            peerV6 = _lastPeerV6;
+            peerV4 = _activePeerV4;
+            peerV6 = _activePeerV6;
+            bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { type = "vdd_lost", reason, sessionId = _activeSessionId }) + "\n");
         }
 
-        // Send 3x spaced by 20ms to guard against transient UDP loss
         for (int i = 0; i < 3; i++)
         {
             if (peerV4 != null && _sockV4 != null)
@@ -235,8 +235,8 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
         IPEndPoint? peerV4, peerV6;
         lock (_peerLock)
         {
-            peerV4 = _lastPeerV4;
-            peerV6 = _lastPeerV6;
+            peerV4 = _activePeerV4;
+            peerV6 = _activePeerV6;
         }
 
         if (peerV4 != null && _sockV4 != null)
@@ -284,40 +284,48 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
 
                 var evt = new HeartbeatMessageEvent(packet, remoteEp, isV6);
 
-                switch (packet.Type)
+                await _dispatch.WaitAsync(ct);
+                try
                 {
-                    case "hb":
-                        lock (_peerLock)
-                        {
-                            if (isV6) _lastPeerV6 = remoteEp;
-                            else _lastPeerV4 = remoteEp;
-                            Interlocked.Exchange(ref _lastHeartbeatTicks, Stopwatch.GetTimestamp());
-                            _hasActiveSession = true;
-                        }
-
-                        var handler = HeartbeatReceived;
-                        if (handler != null)
-                        {
-                            var ack = await handler.Invoke(evt);
-                            if (ack != null)
+                    switch (packet.Type)
+                    {
+                        case "hb":
+                            if (packet.WantStream) lock (_peerLock)
                             {
-                                await TrySendAsync(sock, Encoding.UTF8.GetBytes(SerializeAck(ack)), remoteEp, ct);
+                                if (_activeSessionId != packet.SessionId)
+                                    _activePeerV4 = _activePeerV6 = null;
+                                _activeSessionId = packet.SessionId;
+                                if (isV6) _activePeerV6 = remoteEp;
+                                else _activePeerV4 = remoteEp;
+                                Interlocked.Exchange(ref _lastHeartbeatTicks, Stopwatch.GetTimestamp());
+                                _hasActiveSession = true;
                             }
-                        }
-                        break;
 
-                    case "bye":
-                        MarkSessionClosed();
-                        if (ByeReceived != null)
-                            await ByeReceived.Invoke(evt);
-                        break;
+                            var handler = HeartbeatReceived;
+                            if (handler != null)
+                            {
+                                var ack = await handler.Invoke(evt);
+                                if (ack != null)
+                                {
+                                    await TrySendAsync(sock, Encoding.UTF8.GetBytes(SerializeAck(ack)), remoteEp, ct);
+                                }
+                            }
+                            break;
 
-                    case "sleep":
-                        MarkSessionClosed();
-                        if (SleepReceived != null)
-                            await SleepReceived.Invoke(evt);
-                        break;
+                        case "bye":
+                            if (!TryClose(packet.SessionId)) break;
+                            if (ByeReceived != null)
+                                await ByeReceived.Invoke(evt);
+                            break;
+
+                        case "sleep":
+                            if (!TryClose(packet.SessionId)) break;
+                            if (SleepReceived != null)
+                                await SleepReceived.Invoke(evt);
+                            break;
+                    }
                 }
+                finally { _dispatch.Release(); }
             }
             catch (OperationCanceledException) { break; }
             catch (ObjectDisposedException) { break; }
@@ -334,28 +342,43 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
         while (!ct.IsCancellationRequested)
         {
             await Task.Delay(200, ct);
-            bool timedOut = false;
-            TimeSpan elapsed = TimeSpan.Zero;
-
-            lock (_peerLock)
+            await _dispatch.WaitAsync(ct);
+            try
             {
-                if (_hasActiveSession)
+                bool timedOut = false;
+                TimeSpan elapsed = TimeSpan.Zero;
+
+                lock (_peerLock)
                 {
-                    long last = Interlocked.Read(ref _lastHeartbeatTicks);
-                    elapsed = Stopwatch.GetElapsedTime(last);
-                    if (elapsed >= _timeout)
+                    if (_hasActiveSession)
                     {
-                        _hasActiveSession = false;
-                        timedOut = true;
+                        long last = Interlocked.Read(ref _lastHeartbeatTicks);
+                        elapsed = Stopwatch.GetElapsedTime(last);
+                        if (elapsed >= _timeout)
+                        {
+                            MarkSessionClosed();
+                            timedOut = true;
+                        }
                     }
                 }
-            }
 
-            if (timedOut && HeartbeatTimedOut != null)
-            {
-                try { await HeartbeatTimedOut.Invoke(elapsed); }
-                catch (Exception ex) { _logger?.Error("Heartbeat", "Timeout handler failed", ex); }
+                if (timedOut && HeartbeatTimedOut != null)
+                {
+                    try { await HeartbeatTimedOut.Invoke(elapsed); }
+                    catch (Exception ex) { _logger?.Error("Heartbeat", "Timeout handler failed", ex); }
+                }
             }
+            finally { _dispatch.Release(); }
+        }
+    }
+
+    private bool TryClose(string id)
+    {
+        lock (_peerLock)
+        {
+            if (id.Length > 0 && (!_hasActiveSession || id != _activeSessionId)) return false;
+            MarkSessionClosed();
+            return true;
         }
     }
 
@@ -364,6 +387,7 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
         lock (_peerLock)
         {
             _hasActiveSession = false;
+            _activePeerV4 = _activePeerV6 = null;
         }
     }
 
@@ -405,6 +429,7 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
             return;
         _disposed = true;
         try { StopAsync().GetAwaiter().GetResult(); } catch { }
+        _dispatch.Dispose();
         _rebindLock.Dispose();
     }
 }

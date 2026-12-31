@@ -34,7 +34,24 @@ public sealed class HostSettingsStore
 
     public string FilePath => _filePath;
 
+    private static readonly object Gate = new();
+
+    public HostSettings Update(Func<HostSettings, HostSettings> updater)
+    {
+        lock (Gate)
+        {
+            var next = updater(LoadOrCreate());
+            Save(next);
+            return next;
+        }
+    }
+
     public HostSettings LoadOrCreate()
+    {
+        lock (Gate) return ReadSettings();
+    }
+
+    private HostSettings ReadSettings()
     {
         if (File.Exists(_filePath))
         {
@@ -63,8 +80,15 @@ public sealed class HostSettingsStore
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
-        string tmp = _filePath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(settings, JsonOpts), new UTF8Encoding(false));
-        File.Move(tmp, _filePath, overwrite: true);
+        lock (Gate)
+        {
+            string tmp = $"{_filePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(tmp, JsonSerializer.Serialize(settings, JsonOpts), new UTF8Encoding(false));
+                File.Move(tmp, _filePath, overwrite: true);
+            }
+            finally { File.Delete(tmp); }
+        }
     }
 }

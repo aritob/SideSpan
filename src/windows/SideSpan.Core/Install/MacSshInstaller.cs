@@ -12,7 +12,9 @@ public sealed record MacSshInstallOptions(
     string TargetDir = "~/Applications",
     string AppName = "SideSpan.app",
     bool SkipLaunch = false,
-    bool DryRun = false);
+    bool DryRun = false,
+    TimeSpan? Timeout = null,
+    CancellationToken CancellationToken = default);
 
 public sealed record MacSshInstallResult(
     bool Success,
@@ -54,7 +56,22 @@ public sealed class MacSshInstaller
             throw new ArgumentException($"Refusing target directory '{opt.TargetDir}'. Must stay inside user home (e.g. ~/Applications).", nameof(opt));
     }
 
+    private CancellationToken _token;
+
     public MacSshInstallResult Install(MacSshInstallOptions opt)
+    {
+        var elapsed = Stopwatch.StartNew();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(opt.CancellationToken);
+        deadline.CancelAfter(opt.Timeout ?? TimeSpan.FromSeconds(90));
+        var operation = new MacSshInstaller(_logger) { _token = deadline.Token };
+        try { return operation.InstallCore(opt); }
+        catch (Exception) when (deadline.IsCancellationRequested)
+        {
+            return new(false, 124, opt.CancellationToken.IsCancellationRequested ? "安装已取消" : "安装超时", null, elapsed.ElapsedMilliseconds);
+        }
+    }
+
+    private MacSshInstallResult InstallCore(MacSshInstallOptions opt)
     {
         ValidateOptions(opt);
         var totalSw = Stopwatch.StartNew();
@@ -99,13 +116,13 @@ public sealed class MacSshInstaller
         if (opt.DryRun)
             return new MacSshInstallResult(true, 0, "Dry run succeeded (fingerprint verified, zero files transferred).", verifiedFp, totalSw.ElapsedMilliseconds);
 
-        var mkRes = RunSsh(opt.Host, $"mkdir -p '{remoteTmp}' '{remoteMnt}'");
-        if (mkRes.ExitCode != 0)
-            return new MacSshInstallResult(false, 12, $"Remote mkdir failed: {mkRes.CombinedOutput}", verifiedFp, totalSw.ElapsedMilliseconds);
-
         bool cleanedRemote = false;
         try
         {
+            var mkRes = RunSsh(opt.Host, $"mkdir -p '{remoteTmp}' '{remoteMnt}'");
+            if (mkRes.ExitCode != 0)
+                return new MacSshInstallResult(false, 12, $"Remote mkdir failed: {mkRes.CombinedOutput}", verifiedFp, totalSw.ElapsedMilliseconds);
+
             var scpRes = RunProcess("scp", $"-o BatchMode=yes -o StrictHostKeyChecking=yes -q \"{opt.DmgPath}\" \"{opt.Host}:{remoteDmg}\"");
             if (scpRes.ExitCode != 0)
                 return new MacSshInstallResult(false, 12, $"SCP upload failed: {scpRes.CombinedOutput}", verifiedFp, totalSw.ElapsedMilliseconds);
@@ -118,7 +135,7 @@ public sealed class MacSshInstaller
             string targetDirExpr = opt.TargetDir.Replace("~", "$HOME");
             string script = BuildAtomicInstallScript(remoteTmp, remoteDmg, remoteMnt, targetDirExpr, opt.AppName, execName, dmgBytes, id, opt.SkipLaunch);
             var instRes = RunProcess("ssh", $"-o ConnectTimeout=8 -o BatchMode=yes -o StrictHostKeyChecking=yes \"{opt.Host}\" \"bash -s\"", script);
-            cleanedRemote = true;
+            cleanedRemote = instRes.ExitCode == 0;
 
             _logger?.Info("SshInstall", $"Remote install finished exit={instRes.ExitCode} total={totalSw.ElapsedMilliseconds}ms");
             return new MacSshInstallResult(instRes.ExitCode == 0, instRes.ExitCode, instRes.ExitCode == 0 ? "Installed cleanly." : instRes.CombinedOutput, verifiedFp, totalSw.ElapsedMilliseconds);
@@ -126,7 +143,16 @@ public sealed class MacSshInstaller
         finally
         {
             if (!cleanedRemote)
-                _ = RunSsh(opt.Host, $"hdiutil detach '{remoteMnt}' -force >/dev/null 2>&1 || true; rm -rf '{remoteTmp}'");
+            {
+                using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                _token = bound.Token;
+                try
+                {
+                    var cleanup = RunSsh(opt.Host, $"hdiutil detach '{remoteMnt}' -force >/dev/null 2>&1 || true; rm -rf '{remoteTmp}'");
+                    if (cleanup.ExitCode != 0) _logger?.Warn("SshInstall", "远端清理未完成");
+                }
+                catch (Exception ex) { _logger?.Warn("SshInstall", $"清理失败：{ex.Message}"); }
+            }
         }
     }
 
@@ -201,7 +227,7 @@ public sealed class MacSshInstaller
             """.Replace("\r\n", "\n");
     }
 
-    private static (string Hostname, int Port) ResolveSshTarget(string hostAlias)
+    private (string Hostname, int Port) ResolveSshTarget(string hostAlias)
     {
         var res = RunProcess("ssh", $"-G \"{hostAlias}\"");
         string hostname = hostAlias;
@@ -220,7 +246,7 @@ public sealed class MacSshInstaller
         return (hostname, port);
     }
 
-    private static List<string> FetchHostFingerprints(string hostname, int port)
+    private List<string> FetchHostFingerprints(string hostname, int port)
     {
         string tmpFile = Path.Combine(Path.GetTempPath(), $"sidespan-keyscan-{Guid.NewGuid():N}.txt");
         try
@@ -244,7 +270,7 @@ public sealed class MacSshInstaller
         }
     }
 
-    private static List<string> ReadKnownHostFingerprints(string hostname, int port)
+    private List<string> ReadKnownHostFingerprints(string hostname, int port)
     {
         string query = port == 22 ? hostname : $"[{hostname}]:{port}";
         var res = RunProcess("ssh-keygen", $"-F \"{query}\" -l -E sha256");
@@ -267,7 +293,7 @@ public sealed class MacSshInstaller
         return list;
     }
 
-    private static ProcResult RunSsh(string host, string cmd)
+    private ProcResult RunSsh(string host, string cmd)
         => RunProcess("ssh", $"-o ConnectTimeout=8 -o BatchMode=yes -o StrictHostKeyChecking=yes \"{host}\" \"{cmd.Replace("\"", "\\\"")}\"");
 
     private sealed record ProcResult(int ExitCode, string Stdout, string Stderr)
@@ -275,7 +301,7 @@ public sealed class MacSshInstaller
         public string CombinedOutput => string.IsNullOrWhiteSpace(Stderr) ? Stdout.Trim() : $"{Stdout.Trim()} {Stderr.Trim()}".Trim();
     }
 
-    private static ProcResult RunProcess(string fileName, string arguments, string? stdin = null)
+    private ProcResult RunProcess(string fileName, string arguments, string? stdin = null)
     {
         var psi = new ProcessStartInfo
         {
@@ -290,15 +316,22 @@ public sealed class MacSshInstaller
             StandardErrorEncoding = Encoding.UTF8
         };
 
+        _token.ThrowIfCancellationRequested();
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {fileName}");
+        using var registration = _token.Register(() =>
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        });
+        var stdout = proc.StandardOutput.ReadToEndAsync(_token);
+        var stderr = proc.StandardError.ReadToEndAsync(_token);
         if (stdin != null)
         {
-            proc.StandardInput.Write(stdin);
+            proc.StandardInput.WriteAsync(stdin.AsMemory(), _token).GetAwaiter().GetResult();
             proc.StandardInput.Close();
         }
-        string stdout = proc.StandardOutput.ReadToEnd();
-        string stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit();
-        return new ProcResult(proc.ExitCode, stdout, stderr);
+        proc.WaitForExitAsync(_token).GetAwaiter().GetResult();
+        return new ProcResult(proc.ExitCode, stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult());
     }
 }

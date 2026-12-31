@@ -58,7 +58,10 @@ public enum UpdateChecker {
             pre = String(clean[clean.index(after: dashIdx)...])
             clean = String(clean[..<dashIdx])
         }
-        let parts = clean.split(separator: ".").compactMap { Int($0) }
+        let parts = clean.split(separator: ".", omittingEmptySubsequences: false).map { part -> Int in
+            guard part.utf8.allSatisfy({ (48...57).contains($0) }), let n = Int32(part) else { return 0 }
+            return Int(n)
+        }
         return (
             major: parts.count > 0 ? parts[0] : 0,
             minor: parts.count > 1 ? parts[1] : 0,
@@ -76,7 +79,16 @@ public enum UpdateChecker {
         if pa.pre.isEmpty && !pb.pre.isEmpty { return 1 }
         if !pa.pre.isEmpty && pb.pre.isEmpty { return -1 }
         if pa.pre == pb.pre { return 0 }
-        return pa.pre.lowercased() < pb.pre.lowercased() ? -1 : 1
+        let left = pa.pre.components(separatedBy: ".")
+        let right = pb.pre.components(separatedBy: ".")
+        for (x, y) in zip(left, right) where x != y {
+            let nx = !x.isEmpty && x.utf8.allSatisfy { (48...57).contains($0) }
+            let ny = !y.isEmpty && y.utf8.allSatisfy { (48...57).contains($0) }
+            if nx != ny { return nx ? -1 : 1 }
+            if nx && x.count != y.count { return x.count < y.count ? -1 : 1 }
+            return x.utf8.lexicographicallyPrecedes(y.utf8) ? -1 : 1
+        }
+        return left.count < right.count ? -1 : 1
     }
 
     public static func parseLatestReleaseJSON(currentVersion: String, data: Data) -> UpdateCheckResult {

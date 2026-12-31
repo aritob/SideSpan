@@ -28,6 +28,7 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
 
     private sealed class FakeDisplayManager : IDisplayManager
     {
+        public DisplayEnableOptions? LastOptions { get; private set; }
         public bool EnableSucceeds { get; set; } = true;
         public bool RestoreSucceeds { get; set; } = true;
         public bool IsActive { get; set; }
@@ -49,6 +50,7 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
 
         public DisplayEnableResult EnsureVirtualDisplayActive(DisplayEnableOptions options)
         {
+            LastOptions = options;
             EnableCalls++;
             OrderLog.Add("display_enable");
             if (!EnableSucceeds)
@@ -182,8 +184,8 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         public event Func<HeartbeatMessageEvent, Task>? SleepReceived;
         public event Func<TimeSpan, Task>? HeartbeatTimedOut;
 
-        public Task<HeartbeatAckPayload?> SendHbAsync(long seq, bool wantStream, string sessionId = "s1")
-            => HeartbeatReceived!.Invoke(new HeartbeatMessageEvent(new HeartbeatPacket("hb", seq, sessionId, wantStream), new IPEndPoint(IPAddress.Loopback, 1234), false));
+        public Task<HeartbeatAckPayload?> SendHbAsync(long seq, bool wantStream, string sessionId = "s1", int? width = null, int? height = null, int? fps = null)
+            => HeartbeatReceived!.Invoke(new HeartbeatMessageEvent(new HeartbeatPacket("hb", seq, sessionId, wantStream, width, height, fps), new IPEndPoint(IPAddress.Loopback, 1234), false));
         public Task SendByeAsync()
             => ByeReceived!.Invoke(new HeartbeatMessageEvent(new HeartbeatPacket("bye", 0, "s1", false), new IPEndPoint(IPAddress.Loopback, 1234), false));
         public Task SendSleepAsync()
@@ -226,6 +228,46 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeoutMs && !predicate())
             await Task.Delay(15);
+    }
+
+    [Fact]
+    public async Task NextSessionResetsModeAndReadsLatestSide()
+    {
+        var display = new FakeDisplayManager();
+        var host = new FakeStreamHost(display.OrderLog, NewLogPath());
+        var hb = new FakeHeartbeat();
+        string side = "left";
+        using var coord = new SideSpanHostCoordinator(display, host, hb,
+            new CoordinatorOptions("HOST", ResolveVirtualDisplaySide: () => side));
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true, "s1", 1920, 1080, 30);
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        Assert.True(coord.IsStreamReady);
+        Assert.Equal(("left", 1920u, 30u), (display.LastOptions!.Side, display.LastOptions.Width, display.LastOptions.RefreshHz));
+        Assert.Equal("2560×1600 @ 60Hz", coord.ActiveMode);
+        await hb.SendByeAsync();
+        side = "right";
+        await hb.SendHbAsync(2, true, "s2");
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        Assert.True(coord.IsStreamReady);
+        Assert.Equal(("right", 2560u, 60u), (display.LastOptions.Side, display.LastOptions.Width, display.LastOptions.RefreshHz));
+    }
+
+    [Fact]
+    public async Task ByeInterruptsGuidWaitAndRestoresDisplay()
+    {
+        var display = new FakeDisplayManager();
+        var host = new FakeStreamHost(display.OrderLog, NewLogPath()) { EmitGuidInLog = false };
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(display, host, hb,
+            new CoordinatorOptions("HOST", GuidVerifyTimeout: TimeSpan.FromSeconds(15)));
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true);
+        await WaitUntilAsync(() => host.StartCalls > 0);
+        await hb.SendByeAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.False(coord.IsStreamReady);
+        Assert.False(display.IsActive);
+        Assert.Equal(1, display.RestoreCalls);
     }
 
     [Fact]

@@ -109,7 +109,10 @@ echo "=== 4b. Generating AppIcon.icns ==="
 ICON_PNG="$OBJ_DIR/AppIcon-1024.png"
 ICONSET_DIR="$OBJ_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
-swift "$SCRIPT_DIR/generate-icon.swift" "$ICON_PNG"
+swiftc -O -warnings-as-errors "$SCRIPT_DIR/generate-icon.swift" -o "$OBJ_DIR/generate-icon"
+"$OBJ_DIR/generate-icon" "$ICON_PNG"
+"$OBJ_DIR/generate-icon" "$OBJ_DIR/icon-repeat.png"
+cmp "$ICON_PNG" "$OBJ_DIR/icon-repeat.png"
 for sz in 16 32 128 256 512; do
   sips -z "$sz" "$sz" "$ICON_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
   sz2=$((sz * 2))

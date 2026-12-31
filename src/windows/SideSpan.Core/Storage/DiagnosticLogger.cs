@@ -59,6 +59,7 @@ public static partial class LogRedactor
 /// </summary>
 public sealed class DiagnosticLogger : IDisposable
 {
+    private readonly Queue<string> _fallback = new();
     private readonly string _logsDirectory;
     private readonly long _maxFileBytes;
     private readonly int _maxRetainedFiles;
@@ -83,7 +84,8 @@ public sealed class DiagnosticLogger : IDisposable
         _maxFileBytes = Math.Max(1024, maxFileBytes);
         _maxRetainedFiles = Math.Max(1, maxRetainedFiles);
         _sink = sink;
-        Directory.CreateDirectory(_logsDirectory);
+        try { Directory.CreateDirectory(_logsDirectory); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     public string CurrentLogPath => Path.Combine(_logsDirectory, "sidespan-host.log");
@@ -104,8 +106,16 @@ public sealed class DiagnosticLogger : IDisposable
             if (_disposed)
                 return;
 
-            RotateIfNeeded();
-            File.AppendAllText(CurrentLogPath, line + Environment.NewLine, new UTF8Encoding(false));
+            try
+            {
+                RotateIfNeeded();
+                File.AppendAllText(CurrentLogPath, line + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (_fallback.Count >= 500) _fallback.Dequeue();
+                _fallback.Enqueue(LogRedactor.Redact(line));
+            }
         }
 
         _sink?.Invoke(line);
@@ -120,12 +130,15 @@ public sealed class DiagnosticLogger : IDisposable
             {
                 if (!File.Exists(file))
                     continue;
-                string content = File.ReadAllText(file, Encoding.UTF8);
+                string content;
+                try { content = File.ReadAllText(file, Encoding.UTF8); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
                 sb.AppendLine($"===== {Path.GetFileName(file)} =====");
                 sb.Append(LogRedactor.Redact(content));
                 if (!content.EndsWith('\n'))
                     sb.AppendLine();
             }
+            foreach (var entry in _fallback) sb.AppendLine(entry);
             return sb.ToString();
         }
     }

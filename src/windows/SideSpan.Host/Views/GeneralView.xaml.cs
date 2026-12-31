@@ -47,6 +47,12 @@ public sealed partial class GeneralView : UserControl
     {
         if (_loading) return;
         var (ok, msg) = _state.SetAutoStart(AutoStartToggle.IsOn);
+        if (!ok)
+        {
+            _loading = true;
+            try { AutoStartToggle.IsOn = _state.AutoStartEnabled; }
+            finally { _loading = false; }
+        }
         ShowFeedback(msg, ok ? InfoBarSeverity.Success : InfoBarSeverity.Error);
     }
 

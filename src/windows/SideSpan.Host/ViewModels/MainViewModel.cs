@@ -17,7 +17,7 @@ public sealed record HostStatusSnapshot(
     string EngineTag,
     string EngineSubtitle,
     string EnvironmentDetails,
-    string DirectIPv4,
+    string? DirectIPv4,
     bool IsHealthy,
     bool IsWarning);
 
@@ -40,7 +40,7 @@ public sealed class HostUiState
     private HostSettings _settings;
     private HostState _state = HostState.WaitingForMac;
     private string _stateReason = "waiting";
-    private string _directIPv4 = "192.168.88.1";
+    private string? _directIPv4;
     private string _adapterName = "以太网";
     private bool _adapterUp = true;
     private string _adapterIPv6 = "fe80::";
@@ -71,6 +71,7 @@ public sealed class HostUiState
         _onThemeChanged = onThemeChanged;
         _onEnsurePairingReady = onEnsurePairingReady ?? (() => Task.CompletedTask);
         _settings = _settingsStore.LoadOrCreate();
+        if (!_isIsolated) _settings = _settings with { AutoStartEnabled = _startupHelper.IsEnabled() };
     }
 
     public AppPaths Paths => _paths;
@@ -78,7 +79,11 @@ public sealed class HostUiState
     public DiagnosticLogger Logger => _logger;
     public bool IsIsolated => _isIsolated;
     public string AppVersionText => $"v{typeof(HostUiState).Assembly.GetName().Version?.ToString(3) ?? "1.1.0"}";
-    public string DirectIPv4 => _directIPv4;
+    public string? DirectIPv4 => _directIPv4;
+    public string? DirectIPv6LinkLocal { get; private set; }
+    public System.Net.IPAddress? IPv4Mask { get; private set; }
+    public event Action? AdapterPreferenceChanged;
+    public event Action? AddressesChanged;
     public string LastPairedDeviceName => string.IsNullOrWhiteSpace(_settings.LastPairedDeviceName) ? "MacBook" : _settings.LastPairedDeviceName;
     public bool AutoStartEnabled => _settings.AutoStartEnabled;
     public string VirtualDisplaySide => string.Equals(_settings.VirtualDisplaySide, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
@@ -114,8 +119,8 @@ public sealed class HostUiState
     {
         string? pref = displayChoice == "自动检测直连有线网卡" ? null : displayChoice;
         if (_settings.PreferredAdapterName == pref) return;
-        _settings = _settings with { PreferredAdapterName = pref };
-        _settingsStore.Save(_settings);
+        _settings = _settingsStore.Update(current => current with { PreferredAdapterName = pref });
+        AdapterPreferenceChanged?.Invoke();
         RefreshEnvironment();
     }
 
@@ -123,19 +128,17 @@ public sealed class HostUiState
     {
         string normalized = string.Equals(side, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
         if (_settings.VirtualDisplaySide == normalized) return;
-        _settings = _settings with { VirtualDisplaySide = normalized };
-        _settingsStore.Save(_settings);
+        _settings = _settingsStore.Update(current => current with { VirtualDisplaySide = normalized });
     }
 
     public (bool Ok, string Message) SetAutoStart(bool enabled)
     {
-        _settings = _settings with { AutoStartEnabled = enabled };
-        _settingsStore.Save(_settings);
         string exePath = Services.AppLayout.LauncherExePath;
         try
         {
             if (!_isIsolated)
                 _startupHelper.SetEnabled(enabled, exePath, "--minimized");
+            _settings = _settingsStore.Update(current => current with { AutoStartEnabled = enabled });
             return (true, enabled ? "已开启开机自启动（登录后静默驻留托盘）。" : "已关闭开机自启动。");
         }
         catch (Exception ex)
@@ -148,14 +151,15 @@ public sealed class HostUiState
     public void SetTheme(string theme)
     {
         string normalized = theme is "light" or "dark" ? theme : "system";
-        _settings = _settings with { Theme = normalized };
-        _settingsStore.Save(_settings);
+        _settings = _settingsStore.Update(current => current with { Theme = normalized });
         _onThemeChanged(normalized);
     }
 
-    public void ApplyHostState(HostState state, string reason)
+    public void ApplyHostState(HostState state, string reason, string? mode = null)
     {
         _state = state;
+        if (state is HostState.Streaming or HostState.WaitingForMac)
+            _activeModeTag = mode ?? "2560×1600 @ 60Hz";
         _stateReason = reason;
         RaiseSnapshot();
     }
@@ -164,7 +168,8 @@ public sealed class HostUiState
     {
         _state = HostState.Streaming;
         _stateReason = "preview";
-        _directIPv4 = "192.168.88.1";
+        _directIPv4 = DirectIPv6LinkLocal = null;
+        IPv4Mask = null;
         _adapterName = "以太网";
         _adapterUp = true;
         _adapterIPv6 = "fe80::93da:d860:8c52:19ba%21";
@@ -178,6 +183,7 @@ public sealed class HostUiState
 
     public void RefreshEnvironment()
     {
+        if (!_isIsolated) _settings = _settings with { AutoStartEnabled = _startupHelper.IsEnabled() };
         if (_isIsolated)
         {
             RaiseSnapshot();
@@ -185,12 +191,16 @@ public sealed class HostUiState
         }
         try
         {
+            _directIPv4 = DirectIPv6LinkLocal = null;
+            IPv4Mask = null;
             var adapter = DirectAdapterSelector.FindDirectAdapter(_settings.PreferredAdapterName);
-            if (adapter != null)
+            if (adapter is { IsUp: true })
             {
                 _adapterName = adapter.Name;
                 _adapterUp = adapter.IsUp;
-                _directIPv4 = adapter.IPv4Address?.ToString() ?? "192.168.88.1";
+                _directIPv4 = adapter.IPv4Address?.ToString();
+                DirectIPv6LinkLocal = adapter.IPv6LinkLocalAddress?.ToString();
+                IPv4Mask = adapter.IPv4Mask;
                 _adapterIPv6 = adapter.IPv6LinkLocalAddress?.ToString() ?? "未获取";
             }
             else
@@ -213,6 +223,7 @@ public sealed class HostUiState
             _logger.Warn("UI", $"Environment refresh warning: {ex.Message}");
         }
         RaiseSnapshot();
+        AddressesChanged?.Invoke();
     }
 
     public HostStatusSnapshot CurrentSnapshot()
@@ -282,8 +293,7 @@ public sealed class HostUiState
             var res = await api.SubmitPinAsync(creds, cleanPin, name);
             if (res.Success)
             {
-                _settings = _settings with { LastPairedDeviceName = name };
-                _settingsStore.Save(_settings);
+                _settings = _settingsStore.Update(current => current with { LastPairedDeviceName = name });
                 return (true, $"已成功配对设备「{name}」，后续连接免输 PIN。");
             }
 

@@ -14,7 +14,8 @@ public sealed record DmgHttpServerOptions(
     TimeSpan? IdleTimeout = null,
     IReadOnlyCollection<string>? AllowedPeers = null,
     bool AutoExitAfterComplete = true,
-    bool AllowLoopback = false);
+    bool AllowLoopback = false,
+    IPAddress? IPv4Mask = null);
 
 /// <summary>
 /// Read-only single-file HTTP server for Decision Gate E Path 1 (direct Ethernet DMG delivery).
@@ -59,7 +60,7 @@ public sealed class DmgHttpServer
         IPAddress bindIp = ValidateBindAddress(options.BindAddress);
         TimeSpan timeout = options.IdleTimeout ?? TimeSpan.FromMinutes(5);
         var fileInfo = new FileInfo(options.DmgPath);
-        string sha256 = ComputeSha256(options.DmgPath);
+        string sha256 = await ComputeSha256Async(options.DmgPath, ct).ConfigureAwait(false);
         double sizeMb = fileInfo.Length / 1048576.0;
 
         var allowedPeers = new HashSet<string>(options.AllowedPeers ?? [], StringComparer.OrdinalIgnoreCase);
@@ -93,7 +94,9 @@ public sealed class DmgHttpServer
                 if (remoteIp is { IsIPv4MappedToIPv6: true })
                     remoteIp = remoteIp.MapToIPv4();
 
-                bool complete = HandleClient(client, remoteIp, bindIp, allowedPeers, options.AllowLoopback, htmlBytes, options.DmgPath, fileInfo.Length, sha256);
+                using var transfer = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                transfer.CancelAfter(TimeSpan.FromSeconds(10));
+                bool complete = await HandleClient(transfer, options.IPv4Mask, client, remoteIp, bindIp, allowedPeers, options.AllowLoopback, htmlBytes, options.DmgPath, fileInfo.Length, sha256);
                 if (complete)
                 {
                     completedAny = true;
@@ -114,7 +117,7 @@ public sealed class DmgHttpServer
         }
     }
 
-    private bool HandleClient(
+    private async Task<bool> HandleClient(CancellationTokenSource transfer, IPAddress? mask,
         TcpClient client,
         IPAddress? remoteIp,
         IPAddress bindIp,
@@ -125,20 +128,21 @@ public sealed class DmgHttpServer
         long dmgSize,
         string sha256)
     {
+        var ct = transfer.Token;
         using NetworkStream stream = client.GetStream();
         try
         {
-            if (remoteIp == null || !IsAllowedPeer(remoteIp, bindIp, allowedPeers, allowLoopback))
+            if (remoteIp == null || !IsAllowedPeer(remoteIp, bindIp, allowedPeers, allowLoopback, mask))
             {
                 _logger?.Warn("DmgHttp", $"REJECT 403 peer={remoteIp}");
-                SendSimpleResponse(stream, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden\n");
+                await SendSimpleResponse(stream, ct, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden\n");
                 // Half-close gracefully so Windows doesn't emit TCP RST before client reads 403 body
                 try
                 {
                     client.Client.Shutdown(SocketShutdown.Send);
                     byte[] drain = new byte[1024];
                     client.ReceiveTimeout = 200;
-                    while (stream.Read(drain, 0, drain.Length) > 0) { }
+                    while (await stream.ReadAsync(drain, ct) > 0) { }
                 }
                 catch { }
                 return false;
@@ -148,7 +152,7 @@ public sealed class DmgHttpServer
             int totalRead = 0, headerEnd = -1;
             while (totalRead < headerBuf.Length)
             {
-                int n = stream.Read(headerBuf, totalRead, headerBuf.Length - totalRead);
+                int n = await stream.ReadAsync(headerBuf.AsMemory(totalRead), ct);
                 if (n <= 0) break;
                 totalRead += n;
                 headerEnd = FindHeaderEnd(headerBuf, totalRead);
@@ -164,7 +168,7 @@ public sealed class DmgHttpServer
             string[] parts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length < 2)
             {
-                SendSimpleResponse(stream, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request\n");
+                await SendSimpleResponse(stream, ct, "400 Bad Request", "text/plain; charset=utf-8", "Bad Request\n");
                 return false;
             }
 
@@ -174,13 +178,13 @@ public sealed class DmgHttpServer
 
             if (method is not ("GET" or "HEAD"))
             {
-                SendSimpleResponse(stream, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed\n", "Allow: GET, HEAD\r\n");
+                await SendSimpleResponse(stream, ct, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed\n", "Allow: GET, HEAD\r\n");
                 return false;
             }
 
             if (rawPath.Contains("..") || rawPath.Contains('\\'))
             {
-                SendSimpleResponse(stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found\n");
+                await SendSimpleResponse(stream, ct, "404 Not Found", "text/plain; charset=utf-8", "Not Found\n");
                 return false;
             }
 
@@ -194,9 +198,9 @@ public sealed class DmgHttpServer
                     "X-Content-Type-Options: nosniff\r\n" +
                     "Cache-Control: no-store\r\n" +
                     "Connection: close\r\n\r\n";
-                stream.Write(Encoding.ASCII.GetBytes(headers));
-                if (!isHead) stream.Write(htmlBytes);
-                stream.Flush();
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(headers), ct);
+                if (!isHead) await stream.WriteAsync(htmlBytes, ct);
+                await stream.FlushAsync(ct);
                 return false;
             }
 
@@ -211,30 +215,32 @@ public sealed class DmgHttpServer
                     "X-Content-Type-Options: nosniff\r\n" +
                     "Cache-Control: no-store\r\n" +
                     "Connection: close\r\n\r\n";
-                stream.Write(Encoding.ASCII.GetBytes(headers));
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(headers), ct);
                 if (isHead)
                 {
-                    stream.Flush();
+                    await stream.FlushAsync(ct);
                     return false;
                 }
 
                 long sent = 0;
                 byte[] chunk = new byte[65536];
-                using var fs = new FileStream(dmgPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var fs = new FileStream(dmgPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
                 while (true)
                 {
-                    int r = fs.Read(chunk, 0, chunk.Length);
+                    int r = await fs.ReadAsync(chunk, ct);
                     if (r <= 0) break;
-                    stream.Write(chunk, 0, r);
+                    transfer.CancelAfter(TimeSpan.FromSeconds(30));
+                    await stream.WriteAsync(chunk.AsMemory(0, r), ct);
                     sent += r;
                 }
-                stream.Flush();
+                await stream.FlushAsync(ct);
                 return sent == dmgSize;
             }
 
-            SendSimpleResponse(stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found\n");
+            await SendSimpleResponse(stream, ct, "404 Not Found", "text/plain; charset=utf-8", "Not Found\n");
             return false;
         }
+        catch (OperationCanceledException) when (transfer.IsCancellationRequested) { return false; }
         catch (Exception ex) when (ex is IOException or SocketException)
         {
             _logger?.Warn("DmgHttp", $"Transfer aborted for peer={remoteIp}: {ex.Message}");
@@ -242,7 +248,7 @@ public sealed class DmgHttpServer
         }
     }
 
-    private static bool IsAllowedPeer(IPAddress remoteIp, IPAddress bindIp, HashSet<string> allowedPeers, bool allowLoopback)
+    public static bool IsAllowedPeer(IPAddress remoteIp, IPAddress bindIp, HashSet<string> allowedPeers, bool allowLoopback, IPAddress? mask = null)
     {
         if (allowLoopback && IPAddress.IsLoopback(remoteIp))
             return true;
@@ -259,10 +265,12 @@ public sealed class DmgHttpServer
         {
             byte[] rb = remoteIp.GetAddressBytes();
             byte[] bb = bindIp.GetAddressBytes();
-            return rb[0] == bb[0] && rb[1] == bb[1] && rb[2] == bb[2];
+            var bits = mask?.GetAddressBytes() ?? (bb[0] == 169 && bb[1] == 254
+                ? new byte[] { 255, 255, 0, 0 } : new byte[] { 255, 255, 255, 0 });
+            return bits.Length == 4 && Enumerable.Range(0, 4).All(i => (rb[i] & bits[i]) == (bb[i] & bits[i]));
         }
 
-        return remoteIp.AddressFamily == AddressFamily.InterNetworkV6 && remoteIp.IsIPv6LinkLocal;
+        return remoteIp.AddressFamily == AddressFamily.InterNetworkV6 && remoteIp.IsIPv6LinkLocal && bindIp.IsIPv6LinkLocal && remoteIp.ScopeId == bindIp.ScopeId;
     }
 
     private static int FindHeaderEnd(byte[] buf, int length)
@@ -275,7 +283,7 @@ public sealed class DmgHttpServer
         return -1;
     }
 
-    private static void SendSimpleResponse(NetworkStream stream, string status, string contentType, string body, string extraHeaders = "")
+    private static async Task SendSimpleResponse(NetworkStream stream, CancellationToken ct, string status, string contentType, string body, string extraHeaders = "")
     {
         byte[] bytes = Encoding.UTF8.GetBytes(body);
         string resp =
@@ -286,10 +294,17 @@ public sealed class DmgHttpServer
             "X-Content-Type-Options: nosniff\r\n" +
             "Cache-Control: no-store\r\n" +
             "Connection: close\r\n\r\n";
-        stream.Write(Encoding.ASCII.GetBytes(resp));
-        stream.Write(bytes);
-        stream.Flush();
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(resp), ct);
+        await stream.WriteAsync(bytes, ct);
+        await stream.FlushAsync(ct);
     }
+
+    public static Task<string> ComputeSha256Async(string path, CancellationToken ct) =>
+        Task.Run(async () =>
+        {
+            using var file = File.OpenRead(path);
+            return Convert.ToHexStringLower(await SHA256.HashDataAsync(file, ct));
+        }, ct);
 
     public static string ComputeSha256(string path)
     {

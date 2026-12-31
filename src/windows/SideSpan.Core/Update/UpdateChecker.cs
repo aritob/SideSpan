@@ -49,7 +49,18 @@ public static class UpdateChecker
         bool bPre = !string.IsNullOrEmpty(pb.PreRelease);
         if (!aPre && bPre) return 1;
         if (aPre && !bPre) return -1;
-        return string.Compare(pa.PreRelease, pb.PreRelease, StringComparison.OrdinalIgnoreCase);
+        var left = pa.PreRelease.Split('.');
+        var right = pb.PreRelease.Split('.');
+        foreach (var (x, y) in left.Zip(right))
+        {
+            if (x == y) continue;
+            bool nx = x.Length > 0 && x.All(char.IsAsciiDigit);
+            bool ny = y.Length > 0 && y.All(char.IsAsciiDigit);
+            if (nx != ny) return nx ? -1 : 1;
+            if (nx && x.Length != y.Length) return x.Length.CompareTo(y.Length);
+            return string.CompareOrdinal(x, y);
+        }
+        return left.Length.CompareTo(right.Length);
     }
 
     public static (int Major, int Minor, int Patch, string PreRelease) ParseSemVer(string version)
@@ -69,9 +80,9 @@ public static class UpdateChecker
         }
 
         var parts = clean.Split('.');
-        int major = parts.Length > 0 && int.TryParse(parts[0], out int m) ? m : 0;
-        int minor = parts.Length > 1 && int.TryParse(parts[1], out int n) ? n : 0;
-        int patch = parts.Length > 2 && int.TryParse(parts[2], out int p) ? p : 0;
+        int major = parts.Length > 0 && parts[0].All(char.IsAsciiDigit) && int.TryParse(parts[0], out int m) ? m : 0;
+        int minor = parts.Length > 1 && parts[1].All(char.IsAsciiDigit) && int.TryParse(parts[1], out int n) ? n : 0;
+        int patch = parts.Length > 2 && parts[2].All(char.IsAsciiDigit) && int.TryParse(parts[2], out int p) ? p : 0;
         return (major, minor, patch, pre);
     }
 

@@ -30,7 +30,8 @@ public sealed record CoordinatorOptions(
     TimeSpan? GuidVerifyTimeout = null,
     string? CachedVddMonitorPath = null,
     string? CachedVddSunshineOutputName = null,
-    Action<string, string>? OnVddGuidResolved = null);
+    Action<string, string>? OnVddGuidResolved = null,
+    Func<string>? ResolveVirtualDisplaySide = null);
 
 /// <summary>
 /// Central orchestration state machine enforcing all Phase 1 + PLAN019 invariants:
@@ -71,6 +72,8 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private uint _requestedWidth;
     private uint _requestedHeight;
     private uint _requestedFps;
+    private CancellationTokenSource? _activationCts;
+    public string? ActiveMode => _activeWidth.HasValue ? $"{_activeWidth}×{_activeHeight} @ {_activeFps}Hz" : null;
     private int? _activeWidth;
     private int? _activeHeight;
     private int? _activeFps;
@@ -167,13 +170,15 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
     private Task<HeartbeatAckPayload?> OnHeartbeatReceivedAsync(HeartbeatMessageEvent evt)
     {
-        Interlocked.Exchange(ref _lastHeartbeatSeq, evt.Packet.Seq);
-        string? sid = evt.Packet.SessionId;
-        if (!string.IsNullOrWhiteSpace(sid))
-            Volatile.Write(ref _lastHeartbeatSessionId, sid);
-
+        string sid = evt.Packet.SessionId;
         if (!evt.Packet.WantStream)
             return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: IsVddActive, streamReady: IsStreamReady));
+
+        Interlocked.Exchange(ref _lastHeartbeatSeq, evt.Packet.Seq);
+        if (Interlocked.Exchange(ref _lastHeartbeatSessionId, sid) != sid)
+        {
+            _requestedWidth = _requestedHeight = _requestedFps = 0;
+        }
 
         // Suppress trailing in-flight heartbeats from a session that was just manually restored.
         // A deliberate reconnect from Mac generates a brand-new sessionId UUID and proceeds immediately.
@@ -205,14 +210,17 @@ public sealed class SideSpanHostCoordinator : IDisposable
         {
             if (_activationTask == null || _activationTask.IsCompleted)
             {
-                _activationTask = Task.Run(() => ActivateSessionBackgroundAsync(sid));
+                _activationCts?.Dispose();
+                _activationCts = new CancellationTokenSource();
+                var token = _activationCts.Token;
+                _activationTask = Task.Run(() => ActivateSessionBackgroundAsync(sid, token));
             }
         }
 
         return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: IsVddActive, streamReady: false));
     }
 
-    private async Task ActivateSessionBackgroundAsync(string? triggerSessionId)
+    private async Task ActivateSessionBackgroundAsync(string? triggerSessionId, CancellationToken token)
     {
         await _transitionLock.WaitAsync();
         try
@@ -224,6 +232,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             if (IsVddActive && IsStreamReady && _streamHost.IsRunning)
                 return;
 
+            token.ThrowIfCancellationRequested();
             SetState(HostState.ActivatingDisplay, "mac_requested_stream");
             Volatile.Write(ref _vddActive, false);
             Volatile.Write(ref _streamReady, false);
@@ -234,7 +243,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             var enableOpts = new DisplayEnableOptions(
                 TargetMonitorDevicePath: _options.TargetMonitorDevicePath,
                 MatchSubstring: _options.MatchSubstring,
-                Side: _options.Side,
+                Side: _options.ResolveVirtualDisplaySide?.Invoke() ?? _options.Side,
                 Width: reqW > 0 ? reqW : _options.Width,
                 Height: reqH > 0 ? reqH : _options.Height,
                 RefreshHz: reqFps > 0 ? reqFps : _options.RefreshHz);
@@ -274,7 +283,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             }
 
             string? initialGuid = explicitGuid ?? cachedGuid;
-            await _streamHost.EnsureStartedForActiveVddAsync(initialGuid);
+            await _streamHost.EnsureStartedForActiveVddAsync(initialGuid, token);
             if (!_streamHost.IsRunning)
             {
                 _logger?.Error("Coordinator", "Private Sunshine did not stay running after activation; rolling back VDD.");
@@ -295,7 +304,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
                 enableRes.TargetEntry,
                 initialGuid,
                 allowRebind: explicitGuid == null,
-                verifyTimeout);
+                verifyTimeout, token);
 
             if (!SunshineOutputResolver.IsGuidDeviceId(verifiedGuid))
             {
@@ -312,6 +321,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
             _logger?.Info("Coordinator", $"P0-01 verified VDD GUID {verifiedGuid} for {enableRes.TargetEntry.SourceGdiName} in current launch log slice (offset={_streamHost.CurrentLaunchLogOffset}).");
 
+            token.ThrowIfCancellationRequested();
             Volatile.Write(ref _streamReady, true);
             SetState(HostState.Streaming, "vdd_and_sunshine_ready");
 
@@ -328,6 +338,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             }
             Volatile.Write(ref _vddActive, false);
             Volatile.Write(ref _streamReady, false);
+            if (ex is OperationCanceledException && token.IsCancellationRequested) return;
             SetState(HostState.Faulted, $"activation_exception:{ex.GetType().Name}");
         }
         finally
@@ -340,7 +351,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         DisplayEntry targetEntry,
         string? initialGuid,
         bool allowRebind,
-        TimeSpan timeout)
+        TimeSpan timeout, CancellationToken token)
     {
         string gdiName = targetEntry.SourceGdiName;
         if (string.IsNullOrWhiteSpace(gdiName) || string.IsNullOrWhiteSpace(_streamHost.SunshineLogPath))
@@ -350,7 +361,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         if (SunshineOutputResolver.IsGuidDeviceId(initialGuid))
         {
             string? verifiedFirst = await WaitForVerifiedGuidAsync(
-                _streamHost.SunshineLogPath, firstOffset, gdiName, initialGuid!, timeout);
+                _streamHost.SunshineLogPath, firstOffset, gdiName, initialGuid!, timeout, token);
             if (SunshineOutputResolver.IsGuidDeviceId(verifiedFirst))
                 return verifiedFirst;
 
@@ -361,7 +372,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         }
 
         // Resolve fresh GUID strictly from THIS launch's log slice.
-        string? freshGuid = await WaitForFreshGuidInSliceAsync(_streamHost.SunshineLogPath, firstOffset, gdiName, timeout);
+        string? freshGuid = await WaitForFreshGuidInSliceAsync(_streamHost.SunshineLogPath, firstOffset, gdiName, timeout, token);
         if (!SunshineOutputResolver.IsGuidDeviceId(freshGuid))
             return null;
 
@@ -376,15 +387,15 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
         // Restart private Sunshine bound explicitly to freshGuid, then re-verify in the NEW launch's log slice!
         _logger?.Info("Coordinator", $"Binding private Sunshine output_name {initialGuid ?? "discover"} -> {freshGuid} ({gdiName}) and re-verifying.");
-        await _streamHost.EnsureStartedForActiveVddAsync(freshGuid);
+        await _streamHost.EnsureStartedForActiveVddAsync(freshGuid, token);
         if (!_streamHost.IsRunning)
             return null;
 
         long secondOffset = _streamHost.CurrentLaunchLogOffset;
-        return await WaitForVerifiedGuidAsync(_streamHost.SunshineLogPath, secondOffset, gdiName, freshGuid!, timeout);
+        return await WaitForVerifiedGuidAsync(_streamHost.SunshineLogPath, secondOffset, gdiName, freshGuid!, timeout, token);
     }
 
-    private static async Task<string?> WaitForFreshGuidInSliceAsync(string logPath, long startOffset, string gdiName, TimeSpan timeout)
+    private static async Task<string?> WaitForFreshGuidInSliceAsync(string logPath, long startOffset, string gdiName, TimeSpan timeout, CancellationToken token)
     {
         var deadline = DateTime.UtcNow + timeout;
         while (true)
@@ -394,12 +405,12 @@ public sealed class SideSpanHostCoordinator : IDisposable
                 return guid;
             if (DateTime.UtcNow >= deadline)
                 return null;
-            await Task.Delay(100);
+            await Task.Delay(100, token);
         }
     }
 
     private static async Task<string?> WaitForVerifiedGuidAsync(
-        string logPath, long startOffset, string gdiName, string expectedGuid, TimeSpan timeout)
+        string logPath, long startOffset, string gdiName, string expectedGuid, TimeSpan timeout, CancellationToken token)
     {
         var deadline = DateTime.UtcNow + timeout;
         while (true)
@@ -409,7 +420,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
                 return verified;
             if (DateTime.UtcNow >= deadline)
                 return null;
-            await Task.Delay(100);
+            await Task.Delay(100, token);
         }
     }
 
@@ -497,6 +508,11 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private async Task<DisplayRestoreResult> TeardownSessionAsync(
         string reason, bool broadcastVddLost, bool allowOrphanCleanup, CancellationToken ct)
     {
+        lock (_stateLock)
+        {
+            if (reason == "manual_restore") _suppressedSessionId = _lastHeartbeatSessionId;
+            _activationCts?.Cancel();
+        }
         await _transitionLock.WaitAsync(ct);
         try
         {

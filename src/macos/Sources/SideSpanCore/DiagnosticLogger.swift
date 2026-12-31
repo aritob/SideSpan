@@ -100,9 +100,11 @@ public final class DiagnosticLogger: @unchecked Sendable {
             try? fm.moveItem(at: url, to: rotated)
         }
         if fm.fileExists(atPath: url.path), let fh = try? FileHandle(forWritingTo: url) {
-            fh.seekToEndOfFile()
-            fh.write(data)
-            try? fh.close()
+            defer { try? fh.close() }
+            do {
+                try fh.seekToEnd()
+                try fh.write(contentsOf: data)
+            } catch { return }
         } else {
             try? data.write(to: url, options: [.atomic])
         }

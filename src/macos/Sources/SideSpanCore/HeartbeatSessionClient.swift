@@ -129,9 +129,9 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
     }
 
     public func start(host: String, port: UInt16 = 48995, sessionId: String, wantStream: Bool, width: Int? = nil, height: Int? = nil, fps: Int? = nil) -> Bool {
+        stop()
         lock.lock()
         defer { lock.unlock() }
-        if running { return true }
 
         let isIPv6 = host.contains(":")
         var storage = sockaddr_storage()
@@ -193,7 +193,7 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
 
         sendRawLocked(HeartbeatCodec.encodeHeartbeat(seq: 0, sessionId: sessionId, wantStream: wantStream, width: width, height: height, fps: fps))
 
-        recvQueue.async { [weak self] in self?.receiveLoop() }
+        recvQueue.async { [weak self] in self?.receiveLoop(id: sessionId) }
 
         let timer = DispatchSource.makeTimerSource(queue: timerQueue)
         timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(25))
@@ -201,6 +201,44 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
         timer.resume()
         self.sendTimer = timer
         return true
+    }
+
+    // ACK and timeout may race. Take ownership of the continuation exactly once.
+    private final class PendingProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<HeartbeatAck?, Never>?
+
+        init(_ continuation: CheckedContinuation<HeartbeatAck?, Never>) {
+            self.continuation = continuation
+        }
+
+        func finish(_ result: HeartbeatAck?, client: HeartbeatSessionClient) {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            guard let pending = pending else { return }
+            client.stop()
+            pending.resume(returning: result)
+        }
+    }
+
+    public func probeHostUuid(host: String, port: UInt16, timeoutMs: Int = 2000) async -> HeartbeatAck? {
+        let probe = HeartbeatSessionClient(timeoutMs: timeoutMs, intervalMs: timeoutMs + 1000)
+        return await withCheckedContinuation { continuation in
+            let pending = PendingProbe(continuation)
+            probe.onEvent = { [weak probe] event in
+                if let probe = probe, case .ack(let ack) = event, !ack.hostUuid.isEmpty {
+                    pending.finish(ack, client: probe)
+                }
+            }
+            if !probe.start(host: host, port: port, sessionId: UUID().uuidString, wantStream: false) {
+                pending.finish(nil, client: probe)
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
+                pending.finish(nil, client: probe)
+            }
+        }
     }
 
     public func setWantStream(_ wantStream: Bool) {
@@ -265,12 +303,12 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
         }
     }
 
-    private func receiveLoop() {
+    private func receiveLoop(id: String) {
         var buf = [UInt8](repeating: 0, count: 2048)
         while true {
             lock.lock()
             let fd = sock
-            let active = running
+            let active = running && sessionId == id
             lock.unlock()
             guard active, fd >= 0 else { break }
 
@@ -283,6 +321,8 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
             switch evt {
             case .ack:
                 lock.lock()
+                guard running && sessionId == id else { lock.unlock(); return }
+                firedTerminal = false
                 sawAnyAck = true
                 lastAckAtNs = DispatchTime.now().uptimeNanoseconds
                 lock.unlock()
@@ -290,6 +330,12 @@ public final class HeartbeatSessionClient: HeartbeatTransportProtocol, @unchecke
             case .vddLost:
                 var shouldFire = false
                 lock.lock()
+                guard running && sessionId == id else { lock.unlock(); return }
+                if let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                   let target = json["sessionId"] as? String, !target.isEmpty, target != id {
+                    lock.unlock()
+                    continue
+                }
                 if !firedTerminal {
                     firedTerminal = true
                     shouldFire = true

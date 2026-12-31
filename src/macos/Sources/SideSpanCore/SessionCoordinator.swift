@@ -65,7 +65,33 @@ public final class SessionCoordinator: @unchecked Sendable {
     private let logger: DiagnosticLogger?
     private let onStartStream: ((String, LaunchResult, SessionConnectConfig) -> Bool)
     private let onStopStream: (() -> Void)
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
+    private let streamLifecycleQueue = DispatchQueue(label: "dev.sidespan.stream.lifecycle")
+    private var sessionGeneration: UInt64 = 0
+    private var activeLaunchTask: Task<Void, Never>?
+    private var deadline: DispatchWorkItem?
+    private var retry: DispatchWorkItem?
+    private var attempts = 0
+    private var retryStart: TimeInterval?
+    private let readyTimeout: TimeInterval
+    private var sleepConfig: SessionConnectConfig?
+
+    private func invalidate() {
+        sessionGeneration &+= 1
+        activeLaunchTask?.cancel()
+        deadline?.cancel()
+        retry?.cancel()
+        retry = nil
+        launchInFlight = false
+        if streamStarted { streamLifecycleQueue.async(execute: DispatchWorkItem(block: onStopStream)) }
+        streamStarted = false
+    }
+
+    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return gen == sessionGeneration && !Task.isCancelled
+    }
 
     private var activeConfig: SessionConnectConfig?
     private var launchInFlight = false
@@ -73,7 +99,18 @@ public final class SessionCoordinator: @unchecked Sendable {
     private var currentState: ClientState = .idle
     public private(set) var lastServerInfo: ServerInfo?
     public private(set) var lastNegotiatedConfig: SessionConnectConfig?
-    public var autoReconnectEnabled: Bool = true
+    private var allowReconnect = true
+    public var autoReconnectEnabled: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return allowReconnect }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            allowReconnect = newValue
+            if !newValue && (retry != nil || (attempts > 0 && currentState == .waitingForHostDisplay)) {
+                disconnect()
+            }
+        }
+    }
 
     public var onStateChanged: ((ClientState, String) -> Void)?
 
@@ -81,12 +118,14 @@ public final class SessionCoordinator: @unchecked Sendable {
                 heartbeat: HeartbeatTransportProtocol,
                 display: VideoDisplayProtocol,
                 logger: DiagnosticLogger? = nil,
+                readyTimeout: TimeInterval = 30,
                 onStartStream: @escaping (String, LaunchResult, SessionConnectConfig) -> Bool,
                 onStopStream: @escaping () -> Void) {
         self.pairing = pairing
         self.heartbeat = heartbeat
         self.display = display
         self.logger = logger
+        self.readyTimeout = readyTimeout
         self.onStartStream = onStartStream
         self.onStopStream = onStopStream
 
@@ -106,6 +145,28 @@ public final class SessionCoordinator: @unchecked Sendable {
 
     @discardableResult
     public func connect(config: SessionConnectConfig) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        attempts = 0
+        retryStart = nil
+        return begin(config)
+    }
+
+    private func begin(_ config: SessionConnectConfig) -> Bool {
+        if activeConfig != nil && retry == nil { heartbeat.sendByeAndStop() }
+        invalidate()
+        let gen = sessionGeneration
+        let remaining = retryStart.map { 60 - (ProcessInfo.processInfo.systemUptime - $0) } ?? .infinity
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if self.sessionGeneration == gen && self.currentState == .waitingForHostDisplay && !self.launchInFlight {
+                self.faultAndStopHeartbeat(reason: remaining <= self.readyTimeout ? "reconnect_exhausted" : "host_ready_timeout")
+            }
+        }
+        deadline = timeout
+        DispatchQueue.global().asyncAfter(deadline: .now() + min(readyTimeout, max(0, remaining)), execute: timeout)
         let normalizedHost = ScopeNormalizer.normalizeHostAddress(config.hostAddress, localInterface: config.localInterface)
         let normConfig = SessionConnectConfig(
             hostAddress: normalizedHost,
@@ -123,11 +184,9 @@ public final class SessionCoordinator: @unchecked Sendable {
             bitrateKbps: config.bitrateKbps
         )
 
-        lock.lock()
         activeConfig = normConfig
-        launchInFlight = false
-        streamStarted = false
-        lock.unlock()
+        lastNegotiatedConfig = nil
+        lastServerInfo = nil
 
         setState(.waitingForHostDisplay, reason: "awaiting_vdd_and_sunshine_ready")
         let sid = UUID().uuidString
@@ -141,40 +200,40 @@ public final class SessionCoordinator: @unchecked Sendable {
             fps: normConfig.fps
         )
         if !ok {
-            setState(.faulted, reason: "heartbeat_start_failed")
+            if attempts > 0 { handleStreamTerminated(reason: "heartbeat_start_failed") }
+            else { faultAndStopHeartbeat(reason: "heartbeat_start_failed") }
         }
         return ok
     }
 
     public func disconnect() {
         lock.lock()
+        defer { lock.unlock() }
+        invalidate()
         activeConfig = nil
-        launchInFlight = false
-        let wasStreaming = streamStarted
-        streamStarted = false
-        lock.unlock()
-
         heartbeat.sendByeAndStop()
-        if wasStreaming { onStopStream() }
         display.clearDisplayImmediate(reason: "user_disconnect")
         setState(.idle, reason: "user_disconnect")
     }
 
     public func handleSystemWillSleep() {
         lock.lock()
+        defer { lock.unlock() }
+        sleepConfig = activeConfig
+        invalidate()
         activeConfig = nil
-        launchInFlight = false
-        let wasStreaming = streamStarted
-        streamStarted = false
-        lock.unlock()
-
         heartbeat.sendSleepAndStop()
-        if wasStreaming { onStopStream() }
         display.clearDisplayImmediate(reason: "system_will_sleep")
         setState(.sleeping, reason: "system_will_sleep")
     }
 
     private func handleHeartbeatEvent(_ evt: HeartbeatEvent) {
+        lock.lock()
+        defer {
+            lock.unlock()
+            if case .vddLost = evt { streamLifecycleQueue.sync {} }
+        }
+        guard activeConfig != nil, retry == nil else { return }
         switch evt {
         case .ack(let ack):
             // Strict P0 gate: ONLY proceed to /launch when BOTH vddActive AND streamReady are true!
@@ -192,8 +251,13 @@ public final class SessionCoordinator: @unchecked Sendable {
             lock.unlock()
 
             guard let cfg = configToLaunch else { return }
-            Task { [weak self] in
-                await self?.performVerifiedLaunch(cfg: cfg, ack: ack)
+            deadline?.cancel()
+            let generation = sessionGeneration
+            let previous = activeLaunchTask
+            activeLaunchTask = Task { [weak self] in
+                await previous?.value
+                guard self?.isCurrentGeneration(generation) == true else { return }
+                await self?.performVerifiedLaunch(cfg: cfg, ack: ack, generation: generation)
             }
 
         case .vddLost(let reason):
@@ -209,25 +273,13 @@ public final class SessionCoordinator: @unchecked Sendable {
         }
     }
 
+    // Called with the event lock held. Drain stop callbacks without holding the state lock.
     private func handleManualHostStop(reason: String) {
-        lock.lock()
+        invalidate()
         activeConfig = nil
-        launchInFlight = false
-        let wasStreaming = streamStarted
-        streamStarted = false
-        lock.unlock()
-
         heartbeat.stop()
-        if wasStreaming { onStopStream() }
         display.clearDisplayImmediate(reason: reason)
         setState(.idle, reason: reason)
-    }
-
-    private func finishLaunchAttempt(started: Bool) {
-        lock.lock()
-        launchInFlight = false
-        if started { streamStarted = true }
-        lock.unlock()
     }
 
     private func recordLastServerInfo(_ info: ServerInfo) {
@@ -242,13 +294,12 @@ public final class SessionCoordinator: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func faultAndStopHeartbeat(reason: String, clearDisplay: Bool = true) {
+    private func faultAndStopHeartbeat(reason: String, clearDisplay: Bool = true, generation: UInt64? = nil) {
         lock.lock()
+        defer { lock.unlock() }
+        if let generation = generation, generation != sessionGeneration { return }
+        invalidate()
         activeConfig = nil
-        launchInFlight = false
-        streamStarted = false
-        lock.unlock()
-
         heartbeat.sendByeAndStop()
         if clearDisplay {
             display.clearDisplayImmediate(reason: reason)
@@ -256,24 +307,26 @@ public final class SessionCoordinator: @unchecked Sendable {
         setState(.faulted, reason: reason)
     }
 
-    private func performVerifiedLaunch(cfg: SessionConnectConfig, ack: HeartbeatAck) async {
+    private func performVerifiedLaunch(cfg: SessionConnectConfig, ack: HeartbeatAck, generation: UInt64) async {
         // Verify host UUID consistency when expected UUID is pinned
         let ackUuid = ack.hostUuid.uppercased()
         if let expected = cfg.expectedHostUuid, !expected.isEmpty, !ackUuid.isEmpty, expected != ackUuid {
             logger?.error("Coordinator", "Host UUID mismatch (expected=\(expected), actual=\(ackUuid)) -> aborting /launch.")
-            faultAndStopHeartbeat(reason: "host_uuid_mismatch")
+            faultAndStopHeartbeat(reason: "host_uuid_mismatch", generation: generation)
             return
         }
 
+        guard isCurrentGeneration(generation) else { return }
         let targetUuid = !ackUuid.isEmpty ? ackUuid : (cfg.expectedHostUuid ?? "")
         guard let record = pairing.pairedServerRecord(forHostUuid: targetUuid) else {
             logger?.error("Coordinator", "No paired server certificate found for host UUID=\(targetUuid).")
-            faultAndStopHeartbeat(reason: "missing_paired_cert", clearDisplay: false)
+            faultAndStopHeartbeat(reason: "missing_paired_cert", clearDisplay: false, generation: generation)
             return
         }
 
         do {
             let info = try await pairing.fetchServerInfo(host: cfg.hostAddress, httpPort: ack.sunshinePort)
+            guard isCurrentGeneration(generation) else { return }
             // Validate Sunshine's internal uniqueid against the pinned PairedServerRecord (decoupled from SideSpan hostUuid!)
             if !record.sunshineUniqueId.isEmpty && !info.uniqueId.isEmpty && record.sunshineUniqueId != info.uniqueId.uppercased() {
                 throw SessionError.hostUuidMismatch(expected: record.sunshineUniqueId, actual: info.uniqueId)
@@ -283,6 +336,7 @@ public final class SessionCoordinator: @unchecked Sendable {
 
             // Dynamically resolve "Desktop" appId from /applist instead of hardcoding "1"
             let apps = try await pairing.fetchAppList(host: cfg.hostAddress, httpsPort: ack.httpsPort, serverCertPEM: record.serverCertPEM)
+            guard isCurrentGeneration(generation) else { return }
             let resolvedAppId = apps.first(where: { $0.title.lowercased() == "desktop" })?.id
                 ?? apps.first?.id
                 ?? cfg.appId
@@ -308,6 +362,7 @@ public final class SessionCoordinator: @unchecked Sendable {
             let fellBack = (effW != cfg.width || effH != cfg.height || effFps != cfg.fps)
             recordLastNegotiatedConfig(effCfg)
 
+            guard isCurrentGeneration(generation) else { return }
             let launch = try await pairing.launchApp(
                 host: effCfg.hostAddress,
                 appId: resolvedAppId,
@@ -319,32 +374,90 @@ public final class SessionCoordinator: @unchecked Sendable {
             )
 
             // Normalize any Windows Zone ID (e.g. %21) inside rtspSessionUrl to Mac local %<iface>
-            let normalizedRTSP = ScopeNormalizer.normalizeRTSPURL(launch.rtspSessionUrl, localInterface: effCfg.localInterface)
-            let started = onStartStream(normalizedRTSP, launch, effCfg)
-            finishLaunchAttempt(started: started)
-
-            if started {
-                let reason = fellBack ? "stream_started_fallback:\(effW)x\(effH)@\(effFps)" : "stream_started"
-                setState(.streaming, reason: reason)
-            } else {
-                faultAndStopHeartbeat(reason: "stream_start_failed")
+            guard isCurrentGeneration(generation) else {
+                await pairing.cancelSession(host: cfg.hostAddress, httpsPort: ack.httpsPort, serverCertPEM: record.serverCertPEM)
+                return
             }
+            let normalizedRTSP = ScopeNormalizer.normalizeRTSPURL(launch.rtspSessionUrl, localInterface: effCfg.localInterface)
+            let started = await withCheckedContinuation { continuation in
+                streamLifecycleQueue.async {
+                    let ok = self.isCurrentGeneration(generation) && self.onStartStream(normalizedRTSP, launch, effCfg)
+                    self.lock.lock()
+                    let current = generation == self.sessionGeneration
+                    if current && ok { self.streamStarted = true }
+                    self.lock.unlock()
+                    if ok && !current { self.onStopStream() }
+                    continuation.resume(returning: ok && current)
+                }
+            }
+            guard isCurrentGeneration(generation) else {
+                await pairing.cancelSession(host: cfg.hostAddress, httpsPort: ack.httpsPort, serverCertPEM: record.serverCertPEM)
+                return
+            }
+            complete(generation, started: started, reason: fellBack ? "stream_started_fallback:\(effW)x\(effH)@\(effFps)" : "stream_started")
         } catch {
+            guard isCurrentGeneration(generation) else { return }
             logger?.error("Coordinator", "Verified launch failed: \(error.localizedDescription)")
-            faultAndStopHeartbeat(reason: "launch_failed")
+            complete(generation, started: false, reason: "launch_failed")
         }
+    }
+
+    private func complete(_ gen: UInt64, started: Bool, reason: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sessionGeneration == gen else { return }
+        launchInFlight = false
+        if started {
+            attempts = 0
+            retryStart = nil
+            setState(.streaming, reason: reason)
+        } else if attempts > 0 {
+            handleStreamTerminated(reason: reason)
+        } else {
+            faultAndStopHeartbeat(reason: reason == "launch_failed" ? reason : "stream_start_failed")
+        }
+    }
+
+    public func resumeAfterWake(restore: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard currentState == .sleeping else { return }
+        defer { sleepConfig = nil }
+        if restore, let config = sleepConfig { connect(config: config) }
+        else { setState(.idle, reason: "wake") }
     }
 
     private func handleStreamTerminated(reason: String) {
         lock.lock()
-        let wasStreaming = streamStarted
-        streamStarted = false
-        launchInFlight = false
-        lock.unlock()
-
-        if wasStreaming { onStopStream() }
+        defer { lock.unlock() }
+        guard let cfg = activeConfig, retry == nil else { return }
+        if reason.hasPrefix("connection_terminated_") && !streamStarted && !launchInFlight { return }
+        invalidate()
+        heartbeat.sendByeAndStop()
         display.clearDisplayImmediate(reason: reason)
-        setState(autoReconnectEnabled ? .reconnecting : .idle, reason: reason)
+        guard autoReconnectEnabled else {
+            activeConfig = nil
+            setState(.idle, reason: reason)
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if retryStart == nil { retryStart = now }
+        let delay = [1.0, 2, 4, 6, 8][min(attempts, 4)]
+        guard attempts < 8, now + delay - (retryStart ?? now) <= 60 else {
+            faultAndStopHeartbeat(reason: "reconnect_exhausted")
+            return
+        }
+        attempts += 1
+        let gen = sessionGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if self.sessionGeneration == gen && self.autoReconnectEnabled { _ = self.begin(cfg) }
+        }
+        retry = work
+        setState(.reconnecting, reason: reason)
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func setState(_ next: ClientState, reason: String) {

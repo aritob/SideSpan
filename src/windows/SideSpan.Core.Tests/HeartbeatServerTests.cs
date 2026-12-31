@@ -9,6 +9,34 @@ namespace SideSpan.Core.Tests;
 public sealed class HeartbeatServerTests
 {
     [Fact]
+    public async Task ProbeDoesNotStealPushOrPreventOwnerTimeout()
+    {
+        using var server = new HeartbeatServer(IPAddress.Loopback, null, 0, TimeSpan.FromMilliseconds(450));
+        var timeout = new TaskCompletionSource<TimeSpan>();
+        server.HeartbeatTimedOut += elapsed => { timeout.TrySetResult(elapsed); return Task.CompletedTask; };
+        server.HeartbeatReceived += evt => Task.FromResult<HeartbeatAckPayload?>(
+            new(evt.Packet.Seq, false, false, 48989, 48984, "HOST", "waitingformac"));
+        server.Start();
+        using var owner = new UdpClient(AddressFamily.InterNetwork);
+        using var probe = new UdpClient(AddressFamily.InterNetwork);
+        var endpoint = new IPEndPoint(IPAddress.Loopback, server.BoundPortV4);
+        await owner.SendAsync("""{"type":"hb","sessionId":"owner","wantStream":true}"""u8.ToArray(), endpoint);
+        await owner.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        var ping = """{"type":"hb","sessionId":"probe","wantStream":false}"""u8.ToArray();
+        await probe.SendAsync(ping, endpoint);
+        Assert.Contains("HOST", Encoding.UTF8.GetString((await probe.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(2))).Buffer));
+        await server.BroadcastVddLostAsync("test");
+        Assert.Contains("owner", Encoding.UTF8.GetString((await owner.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(2))).Buffer));
+        for (int i = 0; i < 10 && !timeout.Task.IsCompleted; i++)
+        {
+            await probe.SendAsync(ping, endpoint);
+            await Task.Delay(100);
+        }
+        Assert.True(timeout.Task.IsCompletedSuccessfully);
+        await server.StopAsync();
+    }
+
+    [Fact]
     public async Task SeparateV4AndV6Sockets_BothAckHeartbeat()
     {
         using var server = new HeartbeatServer(
@@ -76,9 +104,15 @@ public sealed class HeartbeatServerTests
         using var client = new UdpClient(AddressFamily.InterNetwork);
         var ep = new IPEndPoint(IPAddress.Loopback, server.BoundPortV4);
 
+        await client.SendAsync(Encoding.UTF8.GetBytes("""{"type":"hb","wantStream":true,"sessionId":"bye-1"}"""), ep);
+        await client.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        await client.SendAsync(Encoding.UTF8.GetBytes("""{"type":"bye","sessionId":"stale"}"""), ep);
         await client.SendAsync(Encoding.UTF8.GetBytes("""{"type":"bye","sessionId":"bye-1"}""" + "\n"), ep);
         Assert.Equal("bye-1", await byeTcs.Task.WaitAsync(TimeSpan.FromSeconds(2)));
 
+        await client.SendAsync(Encoding.UTF8.GetBytes("""{"type":"hb","wantStream":true,"sessionId":"sleep-1"}"""), ep);
+        await client.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        await client.SendAsync(Encoding.UTF8.GetBytes("""{"type":"sleep","sessionId":"stale"}"""), ep);
         await client.SendAsync(Encoding.UTF8.GetBytes("""{"type":"sleep","sessionId":"sleep-1"}""" + "\n"), ep);
         Assert.Equal("sleep-1", await sleepTcs.Task.WaitAsync(TimeSpan.FromSeconds(2)));
 

@@ -139,6 +139,7 @@ public partial class App : Application
         try
         {
             var adapter = DirectAdapterSelector.FindDirectAdapter(settings.PreferredAdapterName);
+            if (adapter?.IsUp != true) adapter = null;
             _uiState!.RefreshEnvironment();
 
             var streamSettings = new SunshineHostSettings(
@@ -168,6 +169,7 @@ public partial class App : Application
                 new CoordinatorOptions(
                     HostUuid: settings.HostUuid,
                     Side: settings.VirtualDisplaySide,
+                    ResolveVirtualDisplaySide: () => _settingsStore!.LoadOrCreate().VirtualDisplaySide,
                     Width: 2560,
                     Height: 1600,
                     RefreshHz: 60,
@@ -177,8 +179,7 @@ public partial class App : Application
                     {
                         try
                         {
-                            var latest = _settingsStore!.LoadOrCreate();
-                            _settingsStore.Save(latest with
+                            _settingsStore!.Update(latest => latest with
                             {
                                 CachedVddMonitorPath = monitorPath,
                                 CachedVddSunshineOutputName = guid
@@ -194,12 +195,14 @@ public partial class App : Application
 
             _coordinator.StateChanged += (_, args) => _mainWindow?.DispatcherQueue.TryEnqueue(() =>
             {
-                _uiState!.ApplyHostState(args.Current, args.Reason);
+                _uiState!.ApplyHostState(args.Current, args.Reason, _coordinator?.ActiveMode);
                 _tray?.UpdateStatus(_uiState.CurrentSnapshot().Headline);
             });
 
             _ = _coordinator.StartAsync();
             _uiState.ApplyHostState(HostState.WaitingForMac, "services_started");
+            _uiState.AdapterPreferenceChanged += RefreshAdapter;
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkAddressChanged;
             NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
             AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
@@ -224,10 +227,16 @@ public partial class App : Application
 
     private void OnNetworkAddressChanged(object? sender, EventArgs e)
     {
-        var oldCts = Interlocked.Exchange(ref _rebindDebounceCts, new CancellationTokenSource());
+        RefreshAdapter();
+    }
+
+    private void RefreshAdapter()
+    {
+        var next = new CancellationTokenSource();
+        var ct = next.Token;
+        var oldCts = Interlocked.Exchange(ref _rebindDebounceCts, next);
         oldCts?.Cancel();
         oldCts?.Dispose();
-        var ct = _rebindDebounceCts!.Token;
 
         _ = Task.Run(async () =>
         {
@@ -237,8 +246,17 @@ public partial class App : Application
                 if (ct.IsCancellationRequested || _heartbeatServer == null || _settingsStore == null) return;
                 var settings = _settingsStore.LoadOrCreate();
                 var adapter = DirectAdapterSelector.FindDirectAdapter(settings.PreferredAdapterName);
-                await _heartbeatServer.RebindAsync(adapter?.IPv4Address ?? System.Net.IPAddress.Loopback, adapter?.IPv6LinkLocalAddress, ct);
-                _mainWindow?.DispatcherQueue.TryEnqueue(() => _uiState?.RefreshEnvironment());
+                if (adapter?.IsUp != true) adapter = null;
+                _mdnsAdvertiser?.ReconfigureAdapter(settings.PreferredAdapterName);
+                try
+                {
+                    await _heartbeatServer.RebindAsync(adapter?.IPv4Address ?? System.Net.IPAddress.Loopback, adapter?.IPv6LinkLocalAddress, ct);
+                }
+                finally
+                {
+                    if (!ct.IsCancellationRequested)
+                        _mainWindow?.DispatcherQueue.TryEnqueue(() => _uiState?.RefreshEnvironment());
+                }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { _logger?.Warn("App", $"Heartbeat hot-rebind failed: {ex.Message}"); }
@@ -321,6 +339,8 @@ public partial class App : Application
 
     private async Task ShutdownServicesAsync()
     {
+        if (_uiState != null) _uiState.AdapterPreferenceChanged -= RefreshAdapter;
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAddressChanged;
         NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
         _rebindDebounceCts?.Cancel();

@@ -44,7 +44,7 @@ public final class DiscoveryService {
     private let queue = DispatchQueue(label: "dev.sidespan.discovery")
     private let logger: DiagnosticLogger?
     private var continuousBrowser: NWBrowser?
-    private let continuousBox = DiscoveryBox()
+
 
     public var onHostsUpdated: (([DiscoveredHost]) -> Void)?
 
@@ -61,6 +61,7 @@ public final class DiscoveryService {
         return await withCheckedContinuation { cont in
             let params = NWParameters()
             params.includePeerToPeer = false
+            params.requiredInterfaceType = .wiredEthernet
             let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."), using: params)
             let box = DiscoveryBox()
 
@@ -95,22 +96,25 @@ public final class DiscoveryService {
         let startNs = DispatchTime.now().uptimeNanoseconds
         let params = NWParameters()
         params.includePeerToPeer = false
+        params.requiredInterfaceType = .wiredEthernet
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."), using: params)
 
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self = self else { return }
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-            for r in results {
-                if let host = Self.parseResult(r, elapsedMs: elapsedMs) {
-                    self.continuousBox.add(host)
-                }
-            }
-            self.onHostsUpdated?(self.continuousBox.all())
+            let hosts = results.compactMap { Self.parseResult($0, elapsedMs: elapsedMs) }
+            self.onHostsUpdated?(Self.wiredSnapshot(hosts))
         }
 
         browser.start(queue: queue)
         self.continuousBrowser = browser
         logger?.info("Discovery", "Continuous NWBrowser started for \(Self.serviceType).local.")
+    }
+
+    public static func wiredSnapshot(_ hosts: [DiscoveredHost]) -> [DiscoveredHost] {
+        let snapshot = DiscoveryBox()
+        for host in hosts where host.isWiredEthernet { snapshot.add(host) }
+        return snapshot.all()
     }
 
     public func stopContinuousBrowse() {

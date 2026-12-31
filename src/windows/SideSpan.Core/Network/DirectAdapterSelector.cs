@@ -12,7 +12,9 @@ public sealed record DirectAdapterInfo(
     bool IsUp,
     IPAddress? IPv4Address,
     IPAddress? IPv6LinkLocalAddress,
-    bool HasDefaultGateway);
+    bool HasDefaultGateway,
+    IPAddress? IPv4Mask = null,
+    int IPv4PrefixLength = 0);
 
 /// <summary>
 /// Selects the direct wired Gigabit Ethernet adapter, strictly excluding Wi-Fi, VPN/TUN, and VMware virtual adapters.
@@ -21,7 +23,9 @@ public static class DirectAdapterSelector
 {
     private static readonly string[] ExcludedNameTokens =
     [
-        "WLAN", "Wi-Fi", "Wireless", "VMnet", "VirtualBox", "Mihomo", "Clash", "Tailscale", "ZeroTier", "Hyper-V", "vEthernet", "Bluetooth"
+        "WLAN", "Wi-Fi", "Wireless", "VMnet", "VirtualBox", "Mihomo", "Clash", "Tailscale", "ZeroTier", "Hyper-V", "vEthernet", "Bluetooth",
+        "WFP Native MAC", "WFP 802.3", "QoS Packet Scheduler", "LightWeight Filter", "NDIS Capture",
+        "WAN Miniport", "Kernel Debug Network Adapter", "VPN", "VNIC"
     ];
 
     public static DirectAdapterInfo? FindDirectAdapter(string? preferredName = null)
@@ -31,16 +35,17 @@ public static class DirectAdapterSelector
         if (!string.IsNullOrWhiteSpace(preferredName))
         {
             var exact = all.FirstOrDefault(n => string.Equals(n.Name, preferredName, StringComparison.OrdinalIgnoreCase));
-            if (exact != null)
+            if (exact != null && IsEligibleWiredAdapter(exact))
                 return ToInfo(exact);
         }
 
         var candidates = all
             .Where(IsEligibleWiredAdapter)
             .Select(ToInfo)
+            .Where(i => i.IsUp && (i.IPv4Address != null || i.IPv6LinkLocalAddress != null))
             .OrderByDescending(i => !i.HasDefaultGateway) // Direct point-to-point cable has no default gateway
-            .ThenByDescending(i => i.IsUp)
             .ThenByDescending(i => i.IPv6LinkLocalAddress != null)
+            .ThenByDescending(i => i.IPv4Address != null)
             .FirstOrDefault();
 
         return candidates;
@@ -76,6 +81,7 @@ public static class DirectAdapterSelector
         bool hasGateway = props.GatewayAddresses.Any(g =>
             !IPAddress.Any.Equals(g.Address) && !IPAddress.IPv6Any.Equals(g.Address));
 
+        var unicast = props.UnicastAddresses.FirstOrDefault(u => u.Address.Equals(v4));
         return new DirectAdapterInfo(
             Name: nic.Name,
             Description: nic.Description,
@@ -84,6 +90,8 @@ public static class DirectAdapterSelector
             IsUp: nic.OperationalStatus == OperationalStatus.Up,
             IPv4Address: v4,
             IPv6LinkLocalAddress: v6,
-            HasDefaultGateway: hasGateway);
+            HasDefaultGateway: hasGateway,
+            IPv4Mask: unicast?.IPv4Mask,
+            IPv4PrefixLength: unicast?.PrefixLength ?? 0);
     }
 }

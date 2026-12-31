@@ -24,7 +24,35 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
     private var sleepObserver: NSObjectProtocol?
     private var selfTestMode = false
     private var previewCaptureDir: String?
-    private var lastAutoConnectUuid: String = ""
+    private var suppressedAutoConnectUuids = Set<String>()
+    private var currentUuid = ""
+    private var pairingTask: Task<Void, Never>?
+    private var pairingGeneration: UInt64 = 0
+    private var wakeObserver: NSObjectProtocol?
+    private var wasActiveBeforeSleep = false
+
+    private func cancelPairing() {
+        pairingGeneration &+= 1
+        pairingTask?.cancel()
+        pairingTask = nil
+        pairingActive = false
+        statusWindow.clearPairingPin()
+    }
+
+    private func userDisconnect() {
+        cancelPairing()
+        if !currentUuid.isEmpty { suppressedAutoConnectUuids.insert(currentUuid) }
+        coordinator.disconnect()
+    }
+
+    private func evaluateAutoConnect() {
+        guard prefs.preferences.autoConnect, !pairingActive, coordinator.state == .idle,
+              let host = discoveredHosts.first(where: {
+                  $0.isWiredEthernet && !$0.uuid.isEmpty && !suppressedAutoConnectUuids.contains($0.uuid) &&
+                  pairing.pairedServerCert(forHostUuid: $0.uuid) != nil
+              }) else { return }
+        connectOrPair(host: host)
+    }
 
     override init() {
         let logDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
@@ -79,10 +107,22 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.coordinator.handleSystemWillSleep()
-            self?.displayWindow.hideDisplay()
+            guard let self = self else { return }
+            self.wasActiveBeforeSleep = [.streaming, .waitingForHostDisplay, .reconnecting].contains(self.coordinator.state)
+            self.cancelPairing()
+            self.coordinator.handleSystemWillSleep()
+            self.displayWindow.hideDisplay()
         }
 
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                guard let self = self, self.coordinator.state == .sleeping else { return }
+                self.coordinator.resumeAfterWake(restore: self.wasActiveBeforeSleep && self.prefs.preferences.autoConnect)
+            }
+        }
+        _ = try? pairing.loadIdentity()
         discovery.startContinuousBrowse()
         statusWindow.showWindow(nil)
         statusWindow.window?.makeKeyAndOrderFront(nil)
@@ -103,6 +143,8 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
         if let o = sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        cancelPairing()
+        if let o = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         discovery.stopContinuousBrowse()
         coordinator?.disconnect()
         displayWindow?.hideDisplay()
@@ -168,7 +210,17 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         let mainScreen = NSScreen.main ?? NSScreen.screens.first
         let scale = mainScreen?.backingScaleFactor ?? 2.0
         let px: (width: Int, height: Int)? = mainScreen.map { s in
-            (width: Int((s.frame.width * scale).rounded()), height: Int((s.frame.height * scale).rounded()))
+            if let id = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
+               let mode = CGDisplayCopyDisplayMode(id) {
+                // Scaled Retina modes report the compositor's oversampled buffer.
+                if mode.ioFlags & UInt32(kDisplayModeNativeFlag) == 0,
+                   let modes = CGDisplayCopyAllDisplayModes(id, [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary) as? [CGDisplayMode],
+                   let native = modes.first(where: { $0.ioFlags & UInt32(kDisplayModeNativeFlag) != 0 }) {
+                    return (native.pixelWidth, native.pixelHeight)
+                }
+                return (mode.pixelWidth, mode.pixelHeight)
+            }
+            return (width: Int((s.frame.width * scale).rounded()), height: Int((s.frame.height * scale).rounded()))
         }
         return prefs.preferences.resolutionPreset.resolveSize(screenPixels: px)
     }
@@ -176,7 +228,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
     private func wireCallbacks() {
         menuBar.onConnectRequested = { [weak self] in self?.connectBestHost() }
         menuBar.onDisconnectRequested = { [weak self] in
-            self?.coordinator.disconnect()
+            self?.userDisconnect()
             self?.displayWindow.hideDisplay()
         }
         menuBar.onOpenStatusWindow = { [weak self] in
@@ -190,7 +242,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         menuBar.onQuitRequested = { NSApp.terminate(nil) }
 
         displayWindow.onDisconnectRequested = { [weak self] in
-            self?.coordinator.disconnect()
+            self?.userDisconnect()
             self?.displayWindow.hideDisplay()
         }
         displayWindow.onRecoverRequested = { [weak self] in
@@ -214,11 +266,11 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         statusWindow.onConnectHost = { [weak self] host in self?.connectOrPair(host: host) }
         statusWindow.onConnectBest = { [weak self] in self?.connectBestHost() }
         statusWindow.onDisconnect = { [weak self] in
-            self?.coordinator.disconnect()
+            self?.userDisconnect()
             self?.displayWindow.hideDisplay()
         }
         statusWindow.onCancelPairing = { [weak self] in
-            self?.pairingActive = false
+            self?.cancelPairing()
             self?.updateUIState(.idle, detail: "已取消本次配对请求")
         }
         statusWindow.onChangeResolution = { [weak self] preset in
@@ -256,7 +308,12 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         statusWindow.onCopyDiagnostics = { [weak self] in self?.copyDiagnosticsToClipboard() }
         statusWindow.onExportLogs = { [weak self] in self?.exportLogsDialog() }
         statusWindow.onResetPairing = { [weak self] in
-            try? self?.pairing.resetPairing()
+            self?.cancelPairing()
+            do { try self?.pairing.resetPairing() }
+            catch {
+                self?.updateUIState(.faulted, detail: "清除配对失败：\(error.localizedDescription)")
+                return
+            }
             self?.statusWindow.clearPairingPin()
             self?.updateUIState(.idle, detail: "已清除本地配对凭据")
         }
@@ -270,6 +327,9 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         coordinator.onStateChanged = { [weak self] state, reason in
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                if reason == "vdd_lost:manual_restore" || reason == "vdd_lost:host_stopping" {
+                    self.suppressedAutoConnectUuids.insert(self.currentUuid)
+                }
                 let neg = self.coordinator.lastNegotiatedConfig
                 let modeLabel = neg.map { "\($0.width)×\($0.height) @ \($0.fps)Hz" } ?? ""
                 let detail = self.friendlyDetail(state: state, reason: reason, neg: neg)
@@ -300,15 +360,8 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
                 if self.coordinator.state == .idle, let first = hosts.first {
                     self.updateUIState(.idle, detail: "有线 \(first.interfaceName) · 已发现 \(first.serviceName)")
                 }
-                if self.prefs.preferences.autoConnect,
-                   self.coordinator.state == .idle,
-                   let wired = hosts.first(where: { $0.isWiredEthernet }),
-                   !wired.uuid.isEmpty,
-                   self.pairing.pairedServerCert(forHostUuid: wired.uuid) != nil,
-                   self.lastAutoConnectUuid != wired.uuid {
-                    self.lastAutoConnectUuid = wired.uuid
-                    self.connectOrPair(host: wired)
-                }
+                self.suppressedAutoConnectUuids.formIntersection(hosts.map(\.uuid))
+                self.evaluateAutoConnect()
             }
         }
     }
@@ -340,6 +393,10 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
     private func setAutoConnect(_ enabled: Bool) {
         prefs.update { $0.autoConnect = enabled }
         coordinator.autoReconnectEnabled = enabled
+        if enabled {
+            suppressedAutoConnectUuids.removeAll()
+            evaluateAutoConnect()
+        }
         statusWindow.updatePreferences(prefs: prefs.preferences)
         refreshMenuBar()
     }
@@ -417,16 +474,35 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let normAddr = ScopeNormalizer.normalizeHostAddress(addr, localInterface: host.interfaceName)
+        cancelPairing()
+        if coordinator.state != .idle { coordinator.disconnect() }
+        currentUuid = host.uuid
+        let gen = pairingGeneration
+        if host.uuid.isEmpty {
+            pairingActive = true
+            updateUIState(.pairing, detail: "正在探测主机身份")
+            pairingTask = Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                let ack = await self.heartbeat.probeHostUuid(host: normAddr, port: UInt16(host.hbPort))
+                guard !Task.isCancelled, gen == self.pairingGeneration else { return }
+                self.pairingActive = false
+                guard let ack = ack else {
+                    self.updateUIState(.faulted, detail: "心跳探测超时，无法确认主机身份")
+                    return
+                }
+                self.connectOrPair(host: DiscoveredHost(
+                    serviceName: host.serviceName, interfaceName: host.interfaceName,
+                    interfaceType: host.interfaceType, isWiredEthernet: host.isWiredEthernet,
+                    ipv4: host.ipv4, ipv6LinkLocal: host.ipv6LinkLocal,
+                    httpPort: ack.sunshinePort, httpsPort: ack.httpsPort, hbPort: host.hbPort,
+                    uuid: ack.hostUuid, discoverMs: host.discoverMs))
+            }
+            return
+        }
         _ = try? pairing.loadOrCreateIdentity()
 
         if !host.uuid.isEmpty && pairing.pairedServerCert(forHostUuid: host.uuid) != nil {
             startStreamingSession(host: host, normalizedAddr: normAddr)
-            return
-        }
-
-        if pairingActive {
-            logger.debug("App", "Ignoring duplicate connectOrPair while pairing is already in progress.")
-            statusWindow.showWindow(nil)
             return
         }
 
@@ -436,36 +512,22 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         statusWindow.showWindow(nil)
         statusWindow.showPairingPin(pin, hostLabel: host.serviceName, fingerprint: host.uuid.isEmpty ? "待核验" : host.uuid)
 
-        Task { [weak self] in
+        pairingTask = Task { @MainActor [weak self] in
             guard let self = self else { return }
-            defer { DispatchQueue.main.async { self.pairingActive = false } }
+            defer { if gen == self.pairingGeneration { self.pairingActive = false } }
             do {
                 let info = try await self.pairing.fetchServerInfo(host: normAddr, httpPort: host.httpPort)
-                if !host.uuid.isEmpty, let _ = self.pairing.pairedServerCert(forHostUuid: host.uuid) {
-                    DispatchQueue.main.async { self.startStreamingSession(host: host, normalizedAddr: normAddr) }
-                    return
-                }
-                let certPEM = try await self.pairing.pair(host: normAddr, httpPort: host.httpPort, pin: pin, serverInfo: info, sideSpanHostUuid: host.uuid)
-                let fp = CryptoIdentityHelper.sha256Hex(of: certPEM).prefix(16)
-                DispatchQueue.main.async {
-                    self.statusWindow.showPairingPin("完成", hostLabel: host.serviceName, fingerprint: "SHA256:\(fp)…")
-                    self.prefs.update { $0.lastPairedHostUuid = host.uuid.isEmpty ? info.uniqueId : host.uuid }
-                    let effectiveUuid = host.uuid.isEmpty ? info.uniqueId : host.uuid
-                    let updated = DiscoveredHost(
-                        serviceName: host.serviceName, interfaceName: host.interfaceName,
-                        interfaceType: host.interfaceType, isWiredEthernet: host.isWiredEthernet,
-                        ipv4: host.ipv4, ipv6LinkLocal: host.ipv6LinkLocal,
-                        httpPort: host.httpPort, httpsPort: info.httpsPort, hbPort: host.hbPort,
-                        uuid: effectiveUuid, discoverMs: host.discoverMs
-                    )
-                    self.startStreamingSession(host: updated, normalizedAddr: normAddr)
-                }
+                guard !Task.isCancelled, gen == self.pairingGeneration else { return }
+                _ = try await self.pairing.pair(host: normAddr, httpPort: host.httpPort, pin: pin,
+                                               serverInfo: info, sideSpanHostUuid: host.uuid)
+                guard !Task.isCancelled, gen == self.pairingGeneration else { return }
+                self.prefs.update { $0.lastPairedHostUuid = host.uuid }
+                self.statusWindow.clearPairingPin()
+                self.startStreamingSession(host: host, normalizedAddr: normAddr)
             } catch {
-                self.logger.error("App", "Pairing failed: \(error.localizedDescription)")
-                DispatchQueue.main.async {
-                    self.statusWindow.clearPairingPin()
-                    self.updateUIState(.faulted, detail: "配对失败：\(error.localizedDescription)")
-                }
+                guard !Task.isCancelled, gen == self.pairingGeneration else { return }
+                self.statusWindow.clearPairingPin()
+                self.updateUIState(.faulted, detail: "配对失败：\(error.localizedDescription)")
             }
         }
     }
@@ -639,6 +701,8 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Verify SleepPreventionGuard acquire/release cycle is idempotent and cleanly releases
+        let resolution = currentTargetResolution()
+        print("SideSpan target: \(resolution.width)x\(resolution.height)")
         let guardTest = SleepPreventionGuard()
         guardTest.acquire(reason: "SideSpan self-test")
         guard guardTest.isActive else {

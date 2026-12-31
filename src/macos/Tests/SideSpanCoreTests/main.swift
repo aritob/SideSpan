@@ -33,6 +33,8 @@ private func waitUntil(_ timeoutMs: Int = 2000, _ predicate: () -> Bool) -> Bool
 // MARK: - Mocks
 
 private final class MockPairingClient: PairingClientProtocol {
+    var blockLaunch: DispatchSemaphore?
+    let cancelledRemote = DispatchSemaphore(value: 0)
     var launchCalls = 0
     var lastLaunchedAppId: String?
     var lastLaunchedMode: String?
@@ -63,12 +65,20 @@ private final class MockPairingClient: PairingClientProtocol {
     func launchApp(host: String, appId: String, mode: String, httpsPort: Int, serverCertPEM: Data,
                    currentGame: Int, codecWant444: Bool) async throws -> LaunchResult {
         launchCalls += 1
+        if let gate = blockLaunch {
+            await withCheckedContinuation { done in
+                DispatchQueue.global().async {
+                    _ = gate.wait(timeout: .now() + 2)
+                    done.resume()
+                }
+            }
+        }
         lastLaunchedAppId = appId
         lastLaunchedMode = mode
         return LaunchResult(rtspSessionUrl: returnedRTSP, riKey: Data(repeating: 1, count: 16), riKeyId: 1, riKeyIv: Data(repeating: 0, count: 16))
     }
 
-    func cancelSession(host: String, httpsPort: Int, serverCertPEM: Data) async {}
+    func cancelSession(host: String, httpsPort: Int, serverCertPEM: Data) async { cancelledRemote.signal() }
 
     func pairedServerRecord(forHostUuid uuid: String) -> PairedServerRecord? {
         return recordsByUuid[uuid.uppercased()]
@@ -162,10 +172,43 @@ private func runLoopbackUdpRoundTrip(isIPv6: Bool, name: String) {
     var tv = timeval(tv_sec: 2, tv_usec: 0)
     setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
+    // The one-shot identity lookup must never request a virtual screen.
+    let probed = DispatchSemaphore(value: 0)
+    let probePort = port
+    Task.detached {
+        let ack = await HeartbeatSessionClient().probeHostUuid(host: isIPv6 ? "::1" : "127.0.0.1", port: probePort)
+        if ack?.hostUuid == "PROBE-ID", ack?.sunshinePort == 49001, ack?.httpsPort == 49002 {
+            probed.signal()
+        }
+    }
+    var packet = [UInt8](repeating: 0, count: 1024)
+    var sender = sockaddr_storage()
+    var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    let count = withUnsafeMutablePointer(to: &sender) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            recvfrom(srv, &packet, packet.count, 0, $0, &length)
+        }
+    }
+    let body = String(decoding: packet.prefix(max(count, 0)), as: UTF8.self)
+    expect(body.contains(#""wantStream":false"#), "\(name) probe never requests streaming")
+    let ackData = Data(#"{"type":"ack","seq":0,"hostUuid":"PROBE-ID","sunshinePort":49001,"httpsPort":49002,"vddActive":false,"streamReady":false,"state":"waitingformac"}"#.utf8)
+    ackData.withUnsafeBytes { bytes in
+        _ = withUnsafePointer(to: &sender) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                sendto(srv, bytes.baseAddress, bytes.count, 0, $0, length)
+            }
+        }
+    }
+    expect(probed.wait(timeout: .now() + 2) == .success, "\(name) real host UUID and advertised ports")
+
     let gotAck = DispatchSemaphore(value: 0)
     var ackMatched = false
-    let client = HeartbeatSessionClient(timeoutMs: 2000, intervalMs: 500)
+    let expired = DispatchSemaphore(value: 0)
+    let lost = DispatchSemaphore(value: 0)
+    let client = HeartbeatSessionClient(timeoutMs: 120, intervalMs: 60)
     client.onEvent = { evt in
+        if case .timeout = evt { expired.signal() }
+        if case .vddLost = evt { lost.signal() }
         if case let .ack(ack) = evt, ack.vddActive && ack.streamReady && ack.hostUuid == "TEST-UUID" {
             ackMatched = true
             gotAck.signal()
@@ -189,15 +232,23 @@ private func runLoopbackUdpRoundTrip(isIPv6: Bool, name: String) {
         let msg = String(cString: buf)
         gotHb = msg.contains("\"type\":\"hb\"") && msg.contains("\"wantStream\":true") && msg.contains("\"sessionId\":\"loop-1\"")
         let reply = "{\"type\":\"ack\",\"seq\":0,\"vddActive\":true,\"streamReady\":true,\"sunshinePort\":48989,\"httpsPort\":48984,\"hostUuid\":\"TEST-UUID\",\"state\":\"streaming\"}\n"
-        reply.utf8.withContiguousStorageIfAvailable { p in
-            _ = withUnsafePointer(to: &peer) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    sendto(srv, p.baseAddress, p.count, 0, $0, peerLen)
+        func respond(_ line: String) {
+            line.utf8.withContiguousStorageIfAvailable { p in
+                _ = withUnsafePointer(to: &peer) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        sendto(srv, p.baseAddress, p.count, 0, $0, peerLen)
+                    }
                 }
             }
         }
+        expect(expired.wait(timeout: .now() + 1) == .success, "\(name) initial timeout fires")
+        respond(reply)
+        expect(gotAck.wait(timeout: .now() + 1) == .success, "\(name) timeout followed by ACK")
+        respond(#"{"type":"vdd_lost","sessionId":"stale","reason":"old"}"#)
+        expect(lost.wait(timeout: .now() + 0.04) == .timedOut, "\(name) rejects stale loss")
+        respond(#"{"type":"vdd_lost","sessionId":"loop-1","reason":"manual_restore"}"#)
+        expect(lost.wait(timeout: .now() + 1) == .success, "\(name) ACK re-arms terminal event")
     }
-    _ = gotAck.wait(timeout: .now() + 2.0)
     client.stop()
     expect(gotHb && ackMatched, "\(name) round-trip hb->ack")
 }
@@ -496,6 +547,78 @@ let newerData = "{\"tag_name\":\"v1.2.0\",\"html_url\":\"https://github.com/arit
 expect(UpdateChecker.parseLatestReleaseJSON(currentVersion: "1.1.0", data: newerData).status == .updateAvailable, "detects newer release")
 let evilData = "{\"tag_name\":\"v9.9.9\",\"html_url\":\"https://evil.example/releases/v9.9.9\",\"body\":\"bad\"}".data(using: .utf8)!
 expect(UpdateChecker.parseLatestReleaseJSON(currentVersion: "1.1.0", data: evilData).status == .offlineOrFailed, "rejects non-whitelist URL")
+
+for (a, b) in [("beta.2", "beta.10"), ("1", "alpha"), ("alpha", "alpha.1"), ("A", "a")] {
+    expect(UpdateChecker.compareVersions("1.2.0-" + a, "1.2.0-" + b) < 0, "SemVer " + a + " < " + b)
+}
+expect(UpdateChecker.compareVersions("1.bad.2", "1.0.2+test") == 0, "SemVer invalid component stays in position")
+do {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("identity")
+    let cert = Data([1,2,3])
+    let identity = ClientIdentity(uniqueId: "fixture", certPEM: cert, keyPEM: Data(),
+        pairedRecords: ["HOST": PairedServerRecord(sunshineUniqueId: "SUN", serverCertPEM: cert, hostName: "Test")])
+    try PairingStore(fileFallbackURL: url).saveIdentity(identity)
+    let cold = PairingStore(fileFallbackURL: url)
+    expect(cold.pairedServerCert(forHostUuid: "host") == cert && cold.pairedServerRecord(forHostUuid: "HOST")?.sunshineUniqueId == "SUN", "Cold identity and independent host IDs")
+    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path) }
+    do { try cold.resetPairing(); expect(false, "Read-only reset must fail") }
+    catch { expect(cold.cachedIdentity?.uniqueId == "fixture", "Failed reset retains cache") }
+} catch { expect(false, "Cold pairing fixture \(error)") }
+
+do {
+    let hb = MockHeartbeatTransport()
+    let coord = SessionCoordinator(pairing: MockPairingClient(), heartbeat: hb, display: MockVideoDisplay(),
+        readyTimeout: 0.08, onStartStream: { _,_,_ in false }, onStopStream: {})
+    let cfg = SessionConnectConfig(hostAddress: "127.0.0.1", localInterface: "lo0", expectedHostUuid: "HOST")
+    coord.connect(config: cfg)
+    expect(waitUntil(500) { coord.state == .faulted }, "Host ready deadline")
+    coord.connect(config: cfg)
+    hb.onEvent?(.timeout(elapsedMs: 8000))
+    expect(coord.state == .reconnecting, "Unexpected timeout schedules retry")
+    coord.autoReconnectEnabled = false
+    expect(coord.state == .idle, "Disable cancels pending retry")
+    coord.handleSystemWillSleep()
+    coord.resumeAfterWake(restore: false)
+    expect(coord.state == .idle, "Wake without restore does not stick in sleeping")
+}
+
+do {
+    let pairing = MockPairingClient()
+    pairing.blockLaunch = DispatchSemaphore(value: 0)
+    let hb = MockHeartbeatTransport()
+    var starts = 0
+    let coord = SessionCoordinator(pairing: pairing, heartbeat: hb, display: MockVideoDisplay(),
+        onStartStream: { _,_,_ in starts += 1; return true }, onStopStream: {})
+    let cfg = SessionConnectConfig(hostAddress: "127.0.0.1", localInterface: "lo0", expectedHostUuid: "HOST-UUID-1")
+    coord.connect(config: cfg)
+    hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming")))
+    expect(waitUntil(800) { pairing.launchCalls == 1 }, "Launch in progress before cancellation")
+    coord.disconnect()
+    pairing.blockLaunch?.signal()
+    expect(pairing.cancelledRemote.wait(timeout: .now() + 1) == .success && starts == 0 && coord.state == .idle, "Expired launch cancels remote session without stream")
+    coord.connect(config: cfg)
+    hb.onEvent?(.timeout(elapsedMs: 8000))
+    expect(waitUntil(1600) { coord.state == .waitingForHostDisplay }, "Retry opens a new heartbeat after backoff")
+    coord.disconnect()
+}
+
+do {
+    func entry(_ wired: Bool, _ address: String) -> DiscoveredHost {
+        DiscoveredHost(serviceName: "test", interfaceName: wired ? "en7" : "en0",
+            interfaceType: wired ? "wiredEthernet" : "wifi", isWiredEthernet: wired,
+            ipv4: address, ipv6LinkLocal: nil, httpPort: 48989, httpsPort: 48984,
+            hbPort: 48995, uuid: "HOST", discoverMs: 0)
+    }
+    let current = entry(true, "169.254.1.2")
+    let wifi = entry(false, "10.0.0.1")
+    expect(DiscoveryService.wiredSnapshot([entry(true, "169.254.2.2"), wifi, current]) == [current],
+           "Discovery replaces stale addresses and filters Wi-Fi")
+    expect(DiscoveryService.wiredSnapshot([wifi]).isEmpty && DiscoveryService.wiredSnapshot([]).isEmpty,
+           "Discovery removes unplugged host on next snapshot")
+}
 
 print("=== SUMMARY: passed=\(passedCount) failed=\(failedCount) ===")
 exit(failedCount == 0 ? 0 : 1)

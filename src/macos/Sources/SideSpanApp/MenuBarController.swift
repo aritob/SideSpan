@@ -85,25 +85,35 @@ public final class MenuBarController: NSObject {
     }
 
     private static func makeTemplateIcon() -> NSImage {
-        let size = NSSize(width: 20, height: 16)
-        let img = NSImage(size: size, flipped: false) { _ in
-            NSColor.black.setStroke()
-            NSColor.black.setFill()
-
-            let left = NSBezierPath(roundedRect: NSRect(x: 1.5, y: 2.5, width: 7.2, height: 11.0), xRadius: 1.8, yRadius: 1.8)
-            left.lineWidth = 1.5
-            left.stroke()
-
-            let right = NSBezierPath(roundedRect: NSRect(x: 11.3, y: 2.5, width: 7.2, height: 11.0), xRadius: 1.8, yRadius: 1.8)
-            right.lineWidth = 1.5
-            right.stroke()
-
-            let bridge = NSBezierPath(roundedRect: NSRect(x: 6.2, y: 6.7, width: 7.6, height: 2.6), xRadius: 1.3, yRadius: 1.3)
-            bridge.fill()
+        let image = NSImage(size: NSSize(width: 20, height: 16), flipped: true) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.saveGState()
+            defer { ctx.restoreGState() }
+            ctx.translateBy(x: 10, y: 8)
+            ctx.scaleBy(x: 19 / 632, y: 19 / 632)
+            ctx.translateBy(x: -512, y: -512)
+            let shift = 40 * hypot(102.0, 190.0) / 190
+            let blocks: [[(CGFloat, CGFloat, CGFloat)]] = [
+                [(196,322,72), (472,322,34), (574,512,34), (472,702,34), (196,702,72)],
+                [(472+shift,322,24), (828,322,72), (828,702,72), (472+shift,702,24), (574+shift,512,74)]
+            ]
+            for (index, block) in blocks.enumerated() {
+                let path = CGMutablePath()
+                path.move(to: CGPoint(x: (block[0].0 + block[4].0)/2, y: (block[0].1 + block[4].1)/2))
+                for (i, v) in block.enumerated() {
+                    let next = block[(i + 1) % block.count]
+                    path.addArc(tangent1End: CGPoint(x: v.0, y: v.1),
+                                tangent2End: CGPoint(x: next.0, y: next.1), radius: v.2)
+                }
+                path.closeSubpath()
+                ctx.addPath(path)
+                ctx.setFillColor(NSColor.black.withAlphaComponent(index == 0 ? 1 : 0.45).cgColor)
+                ctx.fillPath()
+            }
             return true
         }
-        img.isTemplate = true
-        return img
+        image.isTemplate = true
+        return image
     }
 
     public func update(state: ClientState, autoConnect: Bool, codec: CodecPreset, displayMode: DisplayModePreset = .borderlessFullscreen, profileSummary: String = "") {

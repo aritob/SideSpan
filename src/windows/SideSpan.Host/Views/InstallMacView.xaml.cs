@@ -14,6 +14,7 @@ public sealed partial class InstallMacView : UserControl
     private readonly HostUiState _state;
     private readonly DmgHttpServer _httpServer;
     private CancellationTokenSource? _httpCts;
+    private CancellationTokenSource? _sshCts;
     private string? _bundledDmgPath;
     private string? _selectedDmgPath;
     private string? _selectedSha256;
@@ -25,7 +26,8 @@ public sealed partial class InstallMacView : UserControl
         _state = state;
         _httpServer = new DmgHttpServer(_state.Logger);
         InitializeComponent();
-        ShareUrlText.Text = $"http://{_state.DirectIPv4}:8765/";
+        Loaded += (_, _) => { _state.AddressesChanged += RefreshAddress; RefreshAddress(); };
+        Unloaded += (_, _) => _state.AddressesChanged -= RefreshAddress;
         LoadInitialDmg();
     }
 
@@ -77,6 +79,16 @@ public sealed partial class InstallMacView : UserControl
         ResetBundledBtn.Visibility = Visibility.Collapsed;
     }
 
+    private string? _address;
+    private void RefreshAddress()
+    {
+        var address = _state.DirectIPv4 ?? _state.DirectIPv6LinkLocal;
+        if (_address != address) _httpCts?.Cancel();
+        _address = address;
+        ShareUrlText.Text = address == null ? "暂无可用的有线地址" :
+            $"http://{(address.Contains(':') ? $"[{address}]" : address)}:8765/";
+    }
+
     private void UseDmg(string path, bool isCustom)
     {
         _selectedDmgPath = path;
@@ -84,15 +96,18 @@ public sealed partial class InstallMacView : UserControl
         ResetBundledBtn.Visibility = (isCustom && _bundledDmgPath != null && File.Exists(_bundledDmgPath))
             ? Visibility.Visible
             : Visibility.Collapsed;
-        UpdateMeta(path, isCustom);
+        _selectedSha256 = null;
+        _ = UpdateMeta(path, isCustom);
     }
 
-    private void UpdateMeta(string path, bool isCustom)
+    private async Task UpdateMeta(string path, bool isCustom)
     {
         try
         {
             var fi = new FileInfo(path);
-            _selectedSha256 = DmgHttpServer.ComputeSha256(path);
+            var hash = await DmgHttpServer.ComputeSha256Async(path, CancellationToken.None);
+            if (path != _selectedDmgPath) return;
+            _selectedSha256 = hash;
             string name = Path.GetFileName(path);
             string prefix = isCustom ? "自定义安装包" : "已内置 Mac 安装包";
             DmgMetaText.Text = $"{prefix}：{name}（{fi.Length / 1048576.0:F2} MB · SHA-256：{_selectedSha256[..16]}…{_selectedSha256[^6..]}）";
@@ -125,8 +140,7 @@ public sealed partial class InstallMacView : UserControl
                 UseDmg(file.Path, isCustom);
                 if (!_state.IsIsolated && isCustom)
                 {
-                    var latest = _state.SettingsStore.LoadOrCreate();
-                    _state.SettingsStore.Save(latest with { LastMacDmgPath = file.Path });
+                    _state.SettingsStore.Update(latest => latest with { LastMacDmgPath = file.Path });
                 }
             }
         }
@@ -164,6 +178,8 @@ public sealed partial class InstallMacView : UserControl
             return;
         }
 
+        RefreshAddress();
+        if (_address == null) { HttpStatusText.Text = "请先连接有线网卡。"; return; }
         _httpCts = new CancellationTokenSource();
         ToggleHttpBtn.Content = "停止下载服务";
         HttpStatusText.Text = "状态：正在直连网口启动只读 HTTP 服务…";
@@ -171,7 +187,7 @@ public sealed partial class InstallMacView : UserControl
         try
         {
             bool completed = await _httpServer.RunAsync(
-                new DmgHttpServerOptions(_selectedDmgPath, _state.DirectIPv4, 8765, TimeSpan.FromMinutes(5), AutoExitAfterComplete: true),
+                new DmgHttpServerOptions(_selectedDmgPath, _address, 8765, TimeSpan.FromMinutes(5), AutoExitAfterComplete: true, IPv4Mask: _state.IPv4Mask),
                 onListening: (_, url) => DispatcherQueue.TryEnqueue(() =>
                 {
                     ShareUrlText.Text = url;
@@ -212,9 +228,11 @@ public sealed partial class InstallMacView : UserControl
             SshStatusText.Text = "未找到可用的 DMG 文件。";
             return;
         }
-        if (string.IsNullOrWhiteSpace(_selectedSha256)) UpdateMeta(_selectedDmgPath, _usingCustomDmg);
+        if (string.IsNullOrWhiteSpace(_selectedSha256)) await UpdateMeta(_selectedDmgPath, _usingCustomDmg);
         if (string.IsNullOrWhiteSpace(_selectedSha256)) return;
 
+        _sshCts = new CancellationTokenSource();
+        var token = _sshCts.Token;
         SshInstallBtn.IsEnabled = false;
         SshStatusText.Text = "正在校验指纹并推送安装到 ~/Applications…";
         try
@@ -224,7 +242,7 @@ public sealed partial class InstallMacView : UserControl
             string? fp = string.IsNullOrWhiteSpace(SshFpBox.Text) ? null : SshFpBox.Text.Trim();
             var res = await Task.Run(() => installer.Install(new MacSshInstallOptions(
                 Host: host, DmgPath: _selectedDmgPath, ExpectedSha256: _selectedSha256!, ExpectedFingerprint: fp,
-                TargetDir: "~/Applications", AppName: "SideSpan.app")));
+                TargetDir: "~/Applications", AppName: "SideSpan.app", CancellationToken: token)));
             SshStatusText.Text = res.Success
                 ? $"安装成功（耗时 {res.TotalMs} ms，指纹 {res.VerifiedFingerprint}）。"
                 : $"已中止/回滚（exit={res.ExitCode}）：{res.Message}";
@@ -235,12 +253,15 @@ public sealed partial class InstallMacView : UserControl
         }
         finally
         {
+            _sshCts?.Dispose();
+            _sshCts = null;
             SshInstallBtn.IsEnabled = true;
         }
     }
 
     public void StopServerIfRunning()
     {
+        _sshCts?.Cancel();
         try { _httpCts?.Cancel(); } catch { }
     }
 }

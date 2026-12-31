@@ -271,7 +271,12 @@ public final class PairingStore: PairingClientProtocol {
     private let plainSession: URLSession
     private let pairLock = NSLock()
     private var isPairing = false
-    public private(set) var cachedIdentity: ClientIdentity?
+    private let cacheLock = NSRecursiveLock()
+    private var identityCache: ClientIdentity?
+    public private(set) var cachedIdentity: ClientIdentity? {
+        get { cacheLock.lock(); defer { cacheLock.unlock() }; return identityCache }
+        set { cacheLock.lock(); defer { cacheLock.unlock() }; identityCache = newValue }
+    }
 
     public init(fileFallbackURL: URL? = nil, logger: DiagnosticLogger? = nil) {
         self.fileFallbackURL = fileFallbackURL
@@ -294,6 +299,14 @@ public final class PairingStore: PairingClientProtocol {
     }
 
     public func loadIdentity() throws -> ClientIdentity? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        let identity = try readIdentity()
+        cachedIdentity = identity
+        return identity
+    }
+
+    private func readIdentity() throws -> ClientIdentity? {
         if let url = fileFallbackURL {
             guard FileManager.default.fileExists(atPath: url.path) else { return nil }
             let data = try Data(contentsOf: url)
@@ -317,13 +330,15 @@ public final class PairingStore: PairingClientProtocol {
     }
 
     public func saveIdentity(_ identity: ClientIdentity) throws {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         let data = try JSONEncoder().encode(identity)
-        cachedIdentity = identity
 
         if let url = fileFallbackURL {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: [.atomic])
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            cachedIdentity = identity
             return
         }
 
@@ -333,7 +348,7 @@ public final class PairingStore: PairingClientProtocol {
             kSecAttrAccount as String: Self.keychainAccount
         ]
         let updateStatus = SecItemUpdate(match as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if updateStatus == errSecSuccess { return }
+        if updateStatus == errSecSuccess { cachedIdentity = identity; return }
         if updateStatus != errSecItemNotFound {
             throw PairError.keychainFailure(updateStatus, "SecItemUpdate")
         }
@@ -345,9 +360,13 @@ public final class PairingStore: PairingClientProtocol {
         guard addStatus == errSecSuccess else {
             throw PairError.keychainFailure(addStatus, "SecItemAdd")
         }
+        cachedIdentity = identity
     }
 
     public func pairedServerRecord(forHostUuid uuid: String) -> PairedServerRecord? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if cachedIdentity == nil { _ = try? loadIdentity() }
         let key = uuid.uppercased()
         if let rec = cachedIdentity?.pairedRecords[key] {
             return rec
@@ -363,6 +382,8 @@ public final class PairingStore: PairingClientProtocol {
     }
 
     public func resetPairing() throws {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         if let url = fileFallbackURL {
             if FileManager.default.fileExists(atPath: url.path) {
                 try FileManager.default.removeItem(at: url)
@@ -439,6 +460,7 @@ public final class PairingStore: PairingClientProtocol {
         logger?.info("Pairing", "Initiating GameStream 5-step pairing with \(serverInfo.hostname)")
         let step1URL = "http://\(hostPart):\(httpPort)/pair?uniqueid=\(identity.uniqueId)&uuid=\(UUID().uuidString)&devicename=roth&updateState=1&phrase=getservercert&salt=\(hexEncode(salt))&clientcert=\(hexEncode(identity.certPEM))"
         let s1 = parseSimpleXMLTags(try await httpGet(step1URL, session: plainSession))
+        try Task.checkCancellation()
         guard s1["paired"] == "1", let plainCertHex = s1["plaincert"], let serverCertPEM = hexDecode(plainCertHex) else {
             throw PairError.protocolError("Step 1 getservercert failed")
         }
@@ -448,6 +470,7 @@ public final class PairingStore: PairingClientProtocol {
             let encCC = try aesEncryptECB(key16: aesKey, input: clientChallenge)
             let step2URL = "http://\(hostPart):\(httpPort)/pair?uniqueid=\(identity.uniqueId)&uuid=\(UUID().uuidString)&devicename=roth&updateState=1&clientchallenge=\(hexEncode(encCC))"
             let s2 = parseSimpleXMLTags(try await httpGet(step2URL, session: plainSession))
+            try Task.checkCancellation()
             guard s2["paired"] == "1", let respHex = s2["challengeresponse"], let encResp = hexDecode(respHex) else {
                 throw PairError.protocolError("Step 2 clientchallenge failed")
             }
@@ -468,6 +491,7 @@ public final class PairingStore: PairingClientProtocol {
             let encSCR = try aesEncryptECB(key16: aesKey, input: try hash(useSHA256: useSHA256, data: plain))
             let step3URL = "http://\(hostPart):\(httpPort)/pair?uniqueid=\(identity.uniqueId)&uuid=\(UUID().uuidString)&devicename=roth&updateState=1&serverchallengeresp=\(hexEncode(encSCR))"
             let s3 = parseSimpleXMLTags(try await httpGet(step3URL, session: plainSession))
+            try Task.checkCancellation()
             guard s3["paired"] == "1", let psHex = s3["pairingsecret"], let serverPS = hexDecode(psHex), serverPS.count > 16 else {
                 throw PairError.protocolError("Step 3 serverchallengeresp failed")
             }
@@ -493,18 +517,23 @@ public final class PairingStore: PairingClientProtocol {
             clientPS.append(clientSig)
             let step4URL = "http://\(hostPart):\(httpPort)/pair?uniqueid=\(identity.uniqueId)&uuid=\(UUID().uuidString)&devicename=roth&updateState=1&clientpairingsecret=\(hexEncode(clientPS))"
             let s4 = parseSimpleXMLTags(try await httpGet(step4URL, session: plainSession))
+            try Task.checkCancellation()
             guard s4["paired"] == "1" else { throw PairError.pinMismatch }
 
             let mtls = try makeMTLSSession(identity: identity, serverCertPEM: serverCertPEM)
             defer { mtls.session.invalidateAndCancel(); mtls.cleanup() }
             let step5URL = "https://\(hostPart):\(serverInfo.httpsPort)/pair?uniqueid=\(identity.uniqueId)&uuid=\(UUID().uuidString)&devicename=roth&updateState=1&phrase=pairchallenge"
             let s5 = parseSimpleXMLTags(try await httpGet(step5URL, session: mtls.session))
+            try Task.checkCancellation()
             guard s5["paired"] == "1" else { throw PairError.protocolError("Step 5 HTTPS pairchallenge failed") }
 
-            let ssUuid = (sideSpanHostUuid?.isEmpty == false ? sideSpanHostUuid! : serverInfo.uniqueId).uppercased()
+            guard let ssUuid = sideSpanHostUuid?.uppercased(), !ssUuid.isEmpty else {
+                throw PairError.protocolError("Missing SideSpan host UUID")
+            }
             let rec = PairedServerRecord(sunshineUniqueId: serverInfo.uniqueId, serverCertPEM: serverCertPEM, hostName: serverInfo.hostname)
             identity.pairedRecords[ssUuid] = rec
             identity.pairedServers[serverInfo.uniqueId.uppercased()] = serverCertPEM
+            try Task.checkCancellation()
             try saveIdentity(identity)
             logger?.info("Pairing", "Paired & pinned SideSpan hostUuid=\(ssUuid) (sunshineUniqueId=\(serverInfo.uniqueId))")
             return serverCertPEM

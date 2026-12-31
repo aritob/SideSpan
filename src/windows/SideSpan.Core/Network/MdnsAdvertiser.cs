@@ -69,15 +69,33 @@ public sealed class MdnsAdvertiser : IDisposable
         _loopTask = null;
     }
 
+    private string? _preferred;
+    private int _revision;
+
+    public void ReconfigureAdapter(string? preferredAdapterName)
+    {
+        Volatile.Write(ref _preferred, preferredAdapterName);
+        Interlocked.Increment(ref _revision);
+    }
+
     private void RunLoop(CancellationToken ct)
     {
-        var adapter = DirectAdapterSelector.FindDirectAdapter(_options.PreferredAdapterName);
-        if (adapter == null)
+        while (!ct.IsCancellationRequested)
         {
-            _logger?.Warn("mDNS", $"No eligible direct Ethernet adapter found (preferred='{_options.PreferredAdapterName ?? "auto"}').");
-            return;
+            int revision = Volatile.Read(ref _revision);
+            var adapter = DirectAdapterSelector.FindDirectAdapter(revision == 0 ? _options.PreferredAdapterName : Volatile.Read(ref _preferred));
+            if (adapter is not { IsUp: true })
+            {
+                for (int i = 0; i < 20 && revision == Volatile.Read(ref _revision) && !ct.IsCancellationRequested; i++)
+                    ct.WaitHandle.WaitOne(100);
+                continue;
+            }
+            Advertise(adapter, revision, ct);
         }
+    }
 
+    private void Advertise(DirectAdapterInfo adapter, int revision, CancellationToken ct)
+    {
         string instanceName = $"{_options.HostName}.{ServiceType}";
         string hostTarget = $"{_options.HostName}.local";
         int ifIndexV4 = adapter.IfIndexV4;
@@ -91,11 +109,16 @@ public sealed class MdnsAdvertiser : IDisposable
         IPAddress? lastV6 = null;
         var swAnnounce = System.Diagnostics.Stopwatch.StartNew();
 
+        bool changedAdapter = false;
         void RefreshAndAnnounce(bool force)
         {
-            var current = DirectAdapterSelector.FindDirectAdapter(adapter.Name);
-            if (current == null)
+            var current = DirectAdapterSelector.FindDirectAdapter(revision == 0 ? _options.PreferredAdapterName : Volatile.Read(ref _preferred));
+            if (current is not { IsUp: true } || current.Name != adapter.Name ||
+                current.IfIndexV4 != adapter.IfIndexV4 || current.IfIndexV6 != adapter.IfIndexV6)
+            {
+                changedAdapter = true;
                 return;
+            }
 
             string key = $"{current.IsUp}|{current.IPv4Address}|{current.IPv6LinkLocalAddress}";
             bool changed = key != lastAddrKey;
@@ -127,7 +150,7 @@ public sealed class MdnsAdvertiser : IDisposable
         RefreshAndAnnounce(force: true);
         byte[] buf = new byte[1500];
 
-        while (!ct.IsCancellationRequested)
+        while (!changedAdapter && revision == Volatile.Read(ref _revision) && !ct.IsCancellationRequested)
         {
             PollAndRespond(sockV4, buf, instanceName, hostTarget, ifIndexV4, isV6: false, () => (lastV4, lastV6));
             PollAndRespond(sockV6, buf, instanceName, hostTarget, ifIndexV6, isV6: true, () => (lastV4, lastV6));
