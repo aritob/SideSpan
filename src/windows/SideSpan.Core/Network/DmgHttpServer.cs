@@ -15,7 +15,7 @@ public sealed record DmgHttpServerOptions(
     IReadOnlyCollection<string>? AllowedPeers = null,
     bool AutoExitAfterComplete = true,
     bool AllowLoopback = false,
-    IPAddress? IPv4Mask = null);
+    IPAddress? IPv4Mask = null, string? DisplayHostName = null);
 
 /// <summary>
 /// Read-only single-file HTTP server for Decision Gate E Path 1 (direct Ethernet DMG delivery).
@@ -68,7 +68,7 @@ public sealed class DmgHttpServer
         var listener = new TcpListener(bindIp, options.Port);
         listener.Start(backlog: 4);
         int actualPort = ((IPEndPoint)listener.LocalEndpoint).Port;
-        string displayHost = bindIp.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{bindIp}]" : bindIp.ToString();
+        string displayHost = bindIp.AddressFamily == AddressFamily.InterNetworkV6 ? options.DisplayHostName ?? $"[{bindIp}]" : bindIp.ToString();
         string url = $"http://{displayHost}:{actualPort}/";
         byte[] htmlBytes = Encoding.UTF8.GetBytes(BuildLandingHtml(fileInfo.Length, sizeMb, sha256, displayHost, actualPort));
 

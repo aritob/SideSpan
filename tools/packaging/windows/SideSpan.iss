@@ -57,7 +57,7 @@ Name: "{autoprograms}\SideSpan"; Filename: "{app}\SideSpan.exe"
 Name: "{autodesktop}\SideSpan"; Filename: "{app}\SideSpan.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SideSpan"; ValueData: """{app}\SideSpan.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SideSpan"; ValueData: """{app}\SideSpan.exe"" --minimized"; Tasks: autostart
 
 [Run]
 ; Scoped inbound firewall rules (TCP 48984,48989,49010,8765 / UDP 48995,48998-49000,5353)
@@ -160,10 +160,22 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  DataDir: String;
+  DataDir, RunKey, Command, Launcher: String;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     StopInstalledProcessesByFullPath();
+    RunKey := 'Software\Microsoft\Windows\CurrentVersion\Run';
+    Launcher := ExpandConstant('{app}\SideSpan.exe');
+    if RegQueryStringValue(HKCU, RunKey, 'SideSpan', Command) then
+    begin
+      Command := Trim(Command);
+      if (CompareText(Command, '"' + Launcher + '" --minimized') = 0) or
+         (CompareText(Command, '"' + Launcher + '"') = 0) or
+         (CompareText(Command, Launcher) = 0) then
+        RegDeleteValue(HKCU, RunKey, 'SideSpan');
+    end;
+  end;
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
   begin
     DataDir := ExpandConstant('{localappdata}\SideSpan');

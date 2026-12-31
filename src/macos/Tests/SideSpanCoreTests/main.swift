@@ -587,6 +587,43 @@ do {
 
 do {
     let pairing = MockPairingClient()
+    let gate = DispatchSemaphore(value: 0)
+    let stopped = DispatchSemaphore(value: 0)
+    let hb = MockHeartbeatTransport()
+    var starts = 0
+    let coord = SessionCoordinator(pairing: pairing, heartbeat: hb, display: MockVideoDisplay(),
+        readyTimeout: 0.5, maxReconnectDuration: 1.4, onStartStream: { _,_,_ in starts += 1; _ = gate.wait(timeout: .now() + 2); return true }, onStopStream: { stopped.signal() })
+    let cfg = SessionConnectConfig(hostAddress: "127.0.0.1", localInterface: "lo0", expectedHostUuid: "HOST-UUID-1")
+    coord.connect(config: cfg)
+    hb.onEvent?(.timeout(elapsedMs: 8000))
+    expect(waitUntil(1300) { coord.state == .waitingForHostDisplay }, "Retry before hard limit")
+    hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming")))
+    expect(waitUntil(300) { starts == 1 }, "Ready ACK started launch")
+    expect(waitUntil(700) { coord.state == .faulted }, "Hard deadline survives ready ACK")
+    gate.signal()
+    expect(stopped.wait(timeout: .now() + 1) == .success && coord.state == .faulted, "Late stream stopped")
+}
+
+do {
+    let pairing = MockPairingClient()
+    pairing.blockLaunch = DispatchSemaphore(value: 0)
+    let hb = MockHeartbeatTransport()
+    var starts = 0
+    let coord = SessionCoordinator(pairing: pairing, heartbeat: hb, display: MockVideoDisplay(),
+        readyTimeout: 0.5, maxReconnectDuration: 1.4, onStartStream: { _,_,_ in starts += 1; return true }, onStopStream: {})
+    let cfg = SessionConnectConfig(hostAddress: "127.0.0.1", localInterface: "lo0", expectedHostUuid: "HOST-UUID-1")
+    coord.connect(config: cfg)
+    hb.onEvent?(.timeout(elapsedMs: 8000))
+    expect(waitUntil(1300) { coord.state == .waitingForHostDisplay }, "Retry before hard limit")
+    hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: true, streamReady: true, sunshinePort: 48989, httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming")))
+    expect(waitUntil(300) { pairing.launchCalls == 1 }, "Ready ACK started launch")
+    expect(waitUntil(700) { coord.state == .faulted }, "Hard deadline survives ready ACK")
+    pairing.blockLaunch?.signal()
+    expect(pairing.cancelledRemote.wait(timeout: .now() + 1) == .success && starts == 0, "Late launch discarded")
+}
+
+do {
+    let pairing = MockPairingClient()
     pairing.blockLaunch = DispatchSemaphore(value: 0)
     let hb = MockHeartbeatTransport()
     var starts = 0

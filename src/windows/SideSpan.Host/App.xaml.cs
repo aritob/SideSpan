@@ -193,6 +193,10 @@ public partial class App : Application
                     }),
                 _logger);
 
+            _coordinator.DisplayActivated += () => _mainWindow?.DispatcherQueue.TryEnqueue(() =>
+            {
+                _uiState!.RefreshDisplaySnapshot();
+            });
             _coordinator.StateChanged += (_, args) => _mainWindow?.DispatcherQueue.TryEnqueue(() =>
             {
                 _uiState!.ApplyHostState(args.Current, args.Reason, _coordinator?.ActiveMode);
@@ -272,7 +276,7 @@ public partial class App : Application
             var stale = _displayManager.RecoverStaleMarkerIfAny();
             if (stale != null)
                 return stale.ToRestoreResult();
-            return _displayManager.TryDeactivateOrphanVirtualDisplay(rescueWindows: true);
+            return _displayManager.TryDeactivateOrphanVirtualDisplay(knownSideSpanMonitorPath: _settingsStore?.LoadOrCreate().CachedVddMonitorPath, rescueWindows: true);
         }
         return new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "当前未检测到启用中的虚拟副屏，无需恢复。", 0, false);
     }
@@ -302,8 +306,30 @@ public partial class App : Application
     private async Task UninstallApplicationAsync(bool removeDataDir)
     {
         if (_exiting) return;
-        _exiting = true;
         string? uninstaller = AppLayout.UninstallerExePath;
+        if (uninstaller != null)
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uninstaller)
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = AppLayout.AppRoot
+                });
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                _logger?.Warn("App", ex.Message);
+                if (_mainWindow?.Content is Microsoft.UI.Xaml.FrameworkElement root)
+                    await new Microsoft.UI.Xaml.Controls.ContentDialog
+                    {
+                        XamlRoot = root.XamlRoot, Title = "未启动卸载程序",
+                        Content = "卸载已取消或无法启动，SideSpan 将继续运行。", CloseButtonText = "确定"
+                    }.ShowAsync();
+            }
+            return;
+        }
+        _exiting = true;
         try
         {
             await ShutdownServicesAsync();
@@ -313,15 +339,6 @@ public partial class App : Application
             }
             catch { }
 
-            if (uninstaller != null)
-            {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uninstaller)
-                {
-                    UseShellExecute = true,
-                    WorkingDirectory = AppLayout.AppRoot
-                });
-            }
-            else
             {
                 ShortcutHelper.RemoveAllShortcuts();
                 if (removeDataDir && _paths != null && Directory.Exists(_paths.RootDirectory))

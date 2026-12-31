@@ -9,6 +9,42 @@ namespace SideSpan.Core.Tests;
 public sealed class HeartbeatServerTests
 {
     [Fact]
+    public async Task ClosedSessionsCannotRetakePeer()
+    {
+        using var server = new HeartbeatServer(IPAddress.Loopback, IPAddress.IPv6Loopback, 0);
+        using var v4 = new UdpClient(AddressFamily.InterNetwork);
+        using var v6 = new UdpClient(AddressFamily.InterNetworkV6);
+        var events = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        server.HeartbeatReceived += e =>
+        {
+            events.Enqueue(e.Packet.SessionId + e.Packet.Seq);
+            return Task.FromResult<HeartbeatAckPayload?>(new(e.Packet.Seq, false, false, 1, 2, "host", "test"));
+        };
+        server.ByeReceived += e => { events.Enqueue("bye" + e.Packet.SessionId); return Task.CompletedTask; };
+        server.Start();
+        async Task Send(string id, int seq, string type = "hb", bool six = false, bool ack = false)
+        {
+            var socket = six ? v6 : v4;
+            var ep = six ? new IPEndPoint(IPAddress.IPv6Loopback, server.BoundPortV6) : new IPEndPoint(IPAddress.Loopback, server.BoundPortV4);
+            await socket.SendAsync(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { type, sessionId = id, seq, wantStream = true }), ep);
+            if (ack) await socket.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        await Send("A", 1, ack: true);
+        await Send("A", 3, "bye");
+        await Send("B", 1, ack: true);
+        await Send("A", 2);
+        await Send("A", 3, "bye");
+        await Send("B", 2, "bye");
+        await Send("C", 1, ack: true);
+        await Send("C", 3, six: true, ack: true);
+        await Send("C", 2);
+        await Send("D", 1, ack: true);
+        await Send("C", 4);
+        await Send("D", 2, ack: true);
+        Assert.Equal(new[] { "A1", "byeA", "B1", "byeB", "C1", "C3", "D1", "D2" }, events.ToArray());
+    }
+
+    [Fact]
     public async Task ProbeDoesNotStealPushOrPreventOwnerTimeout()
     {
         using var server = new HeartbeatServer(IPAddress.Loopback, null, 0, TimeSpan.FromMilliseconds(450));

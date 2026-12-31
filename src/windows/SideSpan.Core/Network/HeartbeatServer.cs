@@ -73,6 +73,37 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
     private long _lastHeartbeatTicks;
     private string _activeSessionId = "";
     private bool _hasActiveSession;
+    private long _activeHighestSeq;
+    private readonly Dictionary<string, long> _closedSessions = new(StringComparer.Ordinal);
+
+    private bool AcceptPacket(HeartbeatPacket packet, IPEndPoint peer, bool ipv6)
+    {
+        lock (_peerLock)
+        {
+            string id = packet.SessionId;
+            if (_closedSessions.TryGetValue(id, out long closed))
+            {
+                if (Stopwatch.GetElapsedTime(closed) < TimeSpan.FromMinutes(5))
+                {
+                    _logger?.Debug("Heartbeat", "Ignored packet from closed session.");
+                    return false;
+                }
+                _closedSessions.Remove(id);
+            }
+            if (packet.Type != "hb") return true;
+            if (_hasActiveSession && id == _activeSessionId && packet.Seq < _activeHighestSeq)
+                return false;
+            if (!packet.WantStream) return true;
+            if (_hasActiveSession && id != _activeSessionId) MarkSessionClosed();
+            _activeSessionId = id;
+            _activeHighestSeq = packet.Seq;
+            if (ipv6) _activePeerV6 = peer;
+            else _activePeerV4 = peer;
+            _lastHeartbeatTicks = Stopwatch.GetTimestamp();
+            _hasActiveSession = true;
+            return true;
+        }
+    }
     private bool _disposed;
 
     public HeartbeatServer(
@@ -287,20 +318,10 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
                 await _dispatch.WaitAsync(ct);
                 try
                 {
+                    if (!AcceptPacket(packet, remoteEp, isV6)) continue;
                     switch (packet.Type)
                     {
                         case "hb":
-                            if (packet.WantStream) lock (_peerLock)
-                            {
-                                if (_activeSessionId != packet.SessionId)
-                                    _activePeerV4 = _activePeerV6 = null;
-                                _activeSessionId = packet.SessionId;
-                                if (isV6) _activePeerV6 = remoteEp;
-                                else _activePeerV4 = remoteEp;
-                                Interlocked.Exchange(ref _lastHeartbeatTicks, Stopwatch.GetTimestamp());
-                                _hasActiveSession = true;
-                            }
-
                             var handler = HeartbeatReceived;
                             if (handler != null)
                             {
@@ -386,6 +407,12 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
     {
         lock (_peerLock)
         {
+            if (_hasActiveSession && _activeSessionId.Length != 0)
+            {
+                if (_closedSessions.Count >= 128)
+                    _closedSessions.Remove(_closedSessions.MinBy(pair => pair.Value).Key);
+                _closedSessions[_activeSessionId] = Stopwatch.GetTimestamp();
+            }
             _hasActiveSession = false;
             _activePeerV4 = _activePeerV6 = null;
         }

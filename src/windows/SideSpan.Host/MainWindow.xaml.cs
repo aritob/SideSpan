@@ -113,12 +113,12 @@ public sealed partial class MainWindow : Window
             const uint WM_ENDSESSION = 0x0016;
             if (msg == WM_QUERYENDSESSION)
             {
-                _onSystemEndSession.Invoke();
                 return 1; // Allow shutdown to proceed
             }
-            if (msg == WM_ENDSESSION && wParam != 0)
+            if (msg == WM_ENDSESSION)
             {
-                _onSystemEndSession.Invoke();
+                if (wParam != 0) _onSystemEndSession.Invoke();
+                else _state.Logger.Info("App", "System shutdown or logoff cancelled.");
                 return 0;
             }
             return CallWindowProc(_prevWndProc, hWnd, msg, wParam, lParam);

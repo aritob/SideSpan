@@ -11,6 +11,22 @@ namespace SideSpan.Core.Tests;
 public sealed class IntegrationPatchTests
 {
     [Fact]
+    public void SunshineOutputResolver_RequiresCurrentConfiguredOutputAndMapping()
+    {
+        const string guid = "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}";
+        const string mapping = "\"device_id\": \"{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}\", \"display_name\": \"\\\\\\\\.\\\\DISPLAY19\"";
+        string[] invalid = [mapping, "config: 'output_name' = \n" + mapping,
+            "config: 'output_name' = {b7c2e725-91c7-5461-bcd9-f9fa76829aaf}\n" + mapping,
+            $"config: 'output_name' = {guid}\n", $"config: 'output_name' = {guid}\nconfig: 'output_name' = \n" + mapping];
+        foreach (string slice in invalid)
+        {
+            Assert.Null(SunshineOutputResolver.VerifyBoundGuidFromSliceText(slice, @"\\.\DISPLAY19", guid));
+            Assert.Null(SunshineOutputResolver.VerifyBoundGuidFromSliceText(slice, @"\\.\DISPLAY19", null));
+        }
+        Assert.Equal(guid, SunshineOutputResolver.VerifyBoundGuidFromSliceText($"config: 'output_name' = {guid}\n" + mapping, @"\\.\DISPLAY19", guid));
+    }
+
+    [Fact]
     public void SunshineOutputResolver_ParsesGuidStrictlyAndRejectsGdiFallback()
     {
         const string sampleLog = """

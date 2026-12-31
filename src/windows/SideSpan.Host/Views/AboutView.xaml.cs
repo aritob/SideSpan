@@ -20,7 +20,7 @@ public sealed partial class AboutView : UserControl
         InitializeComponent();
         VersionText.Text = _state.AppVersionText;
         UninstallDescText.Text = AppLayout.IsInstalledEdition
-            ? "安全恢复主屏、清理开机自启与快捷方式，并启动卸载向导移除本程序。"
+            ? "启动系统卸载向导，确认卸载后移除程序并清理本安装的开机自启项。"
             : "安全恢复主屏、清理开机自启与快捷方式（便携版清理后可直接删除目录）。";
     }
 

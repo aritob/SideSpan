@@ -80,13 +80,16 @@ public sealed partial class InstallMacView : UserControl
     }
 
     private string? _address;
+    private string ScopeHint => _address?.Contains(':') == true
+        ? " 纯 IPv6 直连模式，请在 Mac Safari 打开上方 .local 地址。如使用裸 IPv6，请将作用域替换为 Mac 有线网口名（如 %en7）。" : "";
+
     private void RefreshAddress()
     {
         var address = _state.DirectIPv4 ?? _state.DirectIPv6LinkLocal;
         if (_address != address) _httpCts?.Cancel();
         _address = address;
         ShareUrlText.Text = address == null ? "暂无可用的有线地址" :
-            $"http://{(address.Contains(':') ? $"[{address}]" : address)}:8765/";
+            $"http://{(address.Contains(':') ? _state.DirectMdnsHostName : address)}:8765/";
     }
 
     private void UseDmg(string path, bool isCustom)
@@ -187,11 +190,11 @@ public sealed partial class InstallMacView : UserControl
         try
         {
             bool completed = await _httpServer.RunAsync(
-                new DmgHttpServerOptions(_selectedDmgPath, _address, 8765, TimeSpan.FromMinutes(5), AutoExitAfterComplete: true, IPv4Mask: _state.IPv4Mask),
+                new DmgHttpServerOptions(_selectedDmgPath, _address, 8765, TimeSpan.FromMinutes(5), AutoExitAfterComplete: true, IPv4Mask: _state.IPv4Mask, DisplayHostName: _state.DirectMdnsHostName),
                 onListening: (_, url) => DispatcherQueue.TryEnqueue(() =>
                 {
                     ShareUrlText.Text = url;
-                    HttpStatusText.Text = "状态：服务已就绪，请在 Mac Safari 打开上方地址下载（下载完成自动关闭）。";
+                    HttpStatusText.Text = "状态：服务已就绪，请在 Mac Safari 打开上方地址下载（下载完成自动关闭）。" + ScopeHint;
                 }),
                 ct: _httpCts.Token);
 

@@ -10,7 +10,7 @@ public sealed partial class UninstallDialog : ContentDialog
         InitializeComponent();
         if (isInstalledEdition)
         {
-            SummaryText.Text = "将先安全恢复 Windows 主屏并停止后台服务，随后启动系统卸载向导以移除 SideSpan 与防火墙规则。";
+            SummaryText.Text = "将在系统卸载向导中再次确认。取消卸载后，SideSpan 将继续运行并保留开机自启设置。";
             HintText.Text = "卸载向导中可自行选择是否保留个人配置与配对凭据。";
             RemoveDataCheck.Visibility = Visibility.Collapsed;
             PrimaryButtonText = "启动卸载向导";

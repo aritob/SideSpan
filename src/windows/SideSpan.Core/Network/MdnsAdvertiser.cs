@@ -21,6 +21,12 @@ public sealed record MdnsServiceOptions(
 /// </summary>
 public sealed class MdnsAdvertiser : IDisposable
 {
+    public static string HostLabel(string name)
+    {
+        var label = new string(name.Take(63).Select(c => char.IsAsciiLetterOrDigit(c) ? c : '-').ToArray()).Trim('-');
+        return label.Length == 0 ? "SideSpan" : label;
+    }
+
     public const string ServiceType = "_sidespan._udp.local";
     private const int MdnsPort = 5353;
     private static readonly IPAddress MdnsV4 = IPAddress.Parse("224.0.0.251");
@@ -96,8 +102,8 @@ public sealed class MdnsAdvertiser : IDisposable
 
     private void Advertise(DirectAdapterInfo adapter, int revision, CancellationToken ct)
     {
-        string instanceName = $"{_options.HostName}.{ServiceType}";
-        string hostTarget = $"{_options.HostName}.local";
+        string instanceName = $"{HostLabel(_options.HostName)}.{ServiceType}";
+        string hostTarget = $"{HostLabel(_options.HostName)}.local";
         int ifIndexV4 = adapter.IfIndexV4;
         int ifIndexV6 = adapter.IfIndexV6 > 0 ? adapter.IfIndexV6 : adapter.IfIndexV4;
 

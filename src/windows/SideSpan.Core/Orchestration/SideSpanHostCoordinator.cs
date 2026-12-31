@@ -69,6 +69,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private bool _vddActive;
     private bool _streamReady;
     private bool _disposed;
+    private volatile bool _endingSession;
     private uint _requestedWidth;
     private uint _requestedHeight;
     private uint _requestedFps;
@@ -107,6 +108,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
     public bool IsVddActive => Volatile.Read(ref _vddActive);
     public bool IsStreamReady => Volatile.Read(ref _streamReady);
     public event EventHandler<HostStateChangedEventArgs>? StateChanged;
+    public event Action? DisplayActivated;
 
     public Task StartAsync(CancellationToken ct = default)
     {
@@ -149,10 +151,11 @@ public sealed class SideSpanHostCoordinator : IDisposable
         => TeardownSessionAsync("manual_restore", broadcastVddLost: _vddActive, allowOrphanCleanup: true, ct);
 
     /// <summary>
-    /// Bounded synchronous teardown invoked from Windows shutdown/logoff hooks (WM_QUERYENDSESSION/WM_ENDSESSION/SessionEnding).
+    /// Bounded synchronous teardown invoked from confirmed WM_ENDSESSION or process exit.
     /// </summary>
     public void EmergencyShutdownRestore(TimeSpan timeout)
     {
+        lock (_stateLock) _endingSession = true;
         try
         {
             using var cts = new CancellationTokenSource(timeout);
@@ -170,6 +173,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
     private Task<HeartbeatAckPayload?> OnHeartbeatReceivedAsync(HeartbeatMessageEvent evt)
     {
+        if (_endingSession) return Task.FromResult<HeartbeatAckPayload?>(null);
         string sid = evt.Packet.SessionId;
         if (!evt.Packet.WantStream)
             return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: IsVddActive, streamReady: IsStreamReady));
@@ -208,7 +212,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
         lock (_stateLock)
         {
-            if (_activationTask == null || _activationTask.IsCompleted)
+            if (!_endingSession && (_activationTask == null || _activationTask.IsCompleted))
             {
                 _activationCts?.Dispose();
                 _activationCts = new CancellationTokenSource();
@@ -267,6 +271,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             _activeHeight = (int)enableRes.TargetEntry.Height;
             _activeFps = enableRes.TargetEntry.RefreshHz > 0 ? (int)Math.Round(enableRes.TargetEntry.RefreshHz) : (int)enableOpts.RefreshHz;
             Volatile.Write(ref _vddActive, true);
+            DisplayActivated?.Invoke();
 
             // P0-01: Choose initial GUID ONLY from explicit override or cached GUID matching MonitorDevicePath.
             // NEVER pass a GDI display name (e.g. \\.\DISPLAY19) to Sunshine.
@@ -532,7 +537,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         {
             if (allowOrphanCleanup)
             {
-                var orphanRes = _displayManager.TryDeactivateOrphanVirtualDisplay(_options.MatchSubstring, rescueWindows: true);
+                var orphanRes = _displayManager.TryDeactivateOrphanVirtualDisplay(matchSubstring: _options.MatchSubstring, knownSideSpanMonitorPath: _cachedMonitorPath, rescueWindows: true);
                 if (orphanRes.Status == DisplayRestoreStatus.OrphanVddDeactivated)
                     SetState(HostState.WaitingForMac, $"recovered:{reason}:orphan");
                 return orphanRes;
@@ -578,7 +583,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         }
         else if (allowOrphanCleanup)
         {
-            restoreResult = _displayManager.TryDeactivateOrphanVirtualDisplay(_options.MatchSubstring, rescueWindows: true);
+            restoreResult = _displayManager.TryDeactivateOrphanVirtualDisplay(matchSubstring: _options.MatchSubstring, knownSideSpanMonitorPath: _cachedMonitorPath, rescueWindows: true);
         }
         else
         {

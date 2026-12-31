@@ -69,7 +69,17 @@ public final class SessionCoordinator: @unchecked Sendable {
     private let streamLifecycleQueue = DispatchQueue(label: "dev.sidespan.stream.lifecycle")
     private var sessionGeneration: UInt64 = 0
     private var activeLaunchTask: Task<Void, Never>?
-    private var deadline: DispatchWorkItem?
+    private var readyDeadline: DispatchWorkItem?
+    private var reconnectHardDeadline: DispatchWorkItem?
+    private let maxReconnectDuration: TimeInterval
+    private var expiresAt: TimeInterval? { retryStart.map { $0 + maxReconnectDuration } }
+    private var expired: Bool { expiresAt.map { ProcessInfo.processInfo.systemUptime >= $0 } ?? false }
+
+    private func endRetry() {
+        reconnectHardDeadline?.cancel()
+        reconnectHardDeadline = nil
+        retryStart = nil
+    }
     private var retry: DispatchWorkItem?
     private var attempts = 0
     private var retryStart: TimeInterval?
@@ -79,7 +89,7 @@ public final class SessionCoordinator: @unchecked Sendable {
     private func invalidate() {
         sessionGeneration &+= 1
         activeLaunchTask?.cancel()
-        deadline?.cancel()
+        readyDeadline?.cancel()
         retry?.cancel()
         retry = nil
         launchInFlight = false
@@ -90,7 +100,7 @@ public final class SessionCoordinator: @unchecked Sendable {
     private func isCurrentGeneration(_ gen: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return gen == sessionGeneration && !Task.isCancelled
+        return gen == sessionGeneration && !expired && !Task.isCancelled
     }
 
     private var activeConfig: SessionConnectConfig?
@@ -119,6 +129,7 @@ public final class SessionCoordinator: @unchecked Sendable {
                 display: VideoDisplayProtocol,
                 logger: DiagnosticLogger? = nil,
                 readyTimeout: TimeInterval = 30,
+                maxReconnectDuration: TimeInterval = 60,
                 onStartStream: @escaping (String, LaunchResult, SessionConnectConfig) -> Bool,
                 onStopStream: @escaping () -> Void) {
         self.pairing = pairing
@@ -126,6 +137,7 @@ public final class SessionCoordinator: @unchecked Sendable {
         self.display = display
         self.logger = logger
         self.readyTimeout = readyTimeout
+        self.maxReconnectDuration = maxReconnectDuration
         self.onStartStream = onStartStream
         self.onStopStream = onStopStream
 
@@ -148,7 +160,7 @@ public final class SessionCoordinator: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         attempts = 0
-        retryStart = nil
+        endRetry()
         return begin(config)
     }
 
@@ -156,7 +168,7 @@ public final class SessionCoordinator: @unchecked Sendable {
         if activeConfig != nil && retry == nil { heartbeat.sendByeAndStop() }
         invalidate()
         let gen = sessionGeneration
-        let remaining = retryStart.map { 60 - (ProcessInfo.processInfo.systemUptime - $0) } ?? .infinity
+        let remaining = retryStart.map { maxReconnectDuration - (ProcessInfo.processInfo.systemUptime - $0) } ?? .infinity
         let timeout = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.lock.lock()
@@ -165,7 +177,7 @@ public final class SessionCoordinator: @unchecked Sendable {
                 self.faultAndStopHeartbeat(reason: remaining <= self.readyTimeout ? "reconnect_exhausted" : "host_ready_timeout")
             }
         }
-        deadline = timeout
+        readyDeadline = timeout
         DispatchQueue.global().asyncAfter(deadline: .now() + min(readyTimeout, max(0, remaining)), execute: timeout)
         let normalizedHost = ScopeNormalizer.normalizeHostAddress(config.hostAddress, localInterface: config.localInterface)
         let normConfig = SessionConnectConfig(
@@ -210,6 +222,7 @@ public final class SessionCoordinator: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         invalidate()
+        endRetry()
         activeConfig = nil
         heartbeat.sendByeAndStop()
         display.clearDisplayImmediate(reason: "user_disconnect")
@@ -221,6 +234,7 @@ public final class SessionCoordinator: @unchecked Sendable {
         defer { lock.unlock() }
         sleepConfig = activeConfig
         invalidate()
+        endRetry()
         activeConfig = nil
         heartbeat.sendSleepAndStop()
         display.clearDisplayImmediate(reason: "system_will_sleep")
@@ -248,16 +262,19 @@ public final class SessionCoordinator: @unchecked Sendable {
                 launchInFlight = true
                 configToLaunch = cfg
             }
-            lock.unlock()
+            defer { lock.unlock() }
 
             guard let cfg = configToLaunch else { return }
-            deadline?.cancel()
+            readyDeadline?.cancel()
             let generation = sessionGeneration
+            let limit = expiresAt
             let previous = activeLaunchTask
             activeLaunchTask = Task { [weak self] in
                 await previous?.value
                 guard self?.isCurrentGeneration(generation) == true else { return }
-                await self?.performVerifiedLaunch(cfg: cfg, ack: ack, generation: generation)
+                await RequestBudget.$expiresAt.withValue(limit) {
+                    await self?.performVerifiedLaunch(cfg: cfg, ack: ack, generation: generation)
+                }
             }
 
         case .vddLost(let reason):
@@ -276,6 +293,7 @@ public final class SessionCoordinator: @unchecked Sendable {
     // Called with the event lock held. Drain stop callbacks without holding the state lock.
     private func handleManualHostStop(reason: String) {
         invalidate()
+        endRetry()
         activeConfig = nil
         heartbeat.stop()
         display.clearDisplayImmediate(reason: reason)
@@ -299,6 +317,7 @@ public final class SessionCoordinator: @unchecked Sendable {
         defer { lock.unlock() }
         if let generation = generation, generation != sessionGeneration { return }
         invalidate()
+        endRetry()
         activeConfig = nil
         heartbeat.sendByeAndStop()
         if clearDisplay {
@@ -375,7 +394,12 @@ public final class SessionCoordinator: @unchecked Sendable {
 
             // Normalize any Windows Zone ID (e.g. %21) inside rtspSessionUrl to Mac local %<iface>
             guard isCurrentGeneration(generation) else {
-                await pairing.cancelSession(host: cfg.hostAddress, httpsPort: ack.httpsPort, serverCertPEM: record.serverCertPEM)
+                // Remote cleanup must survive cancellation of the expired launch task.
+                await Task { [pairing] in
+                    await RequestBudget.$expiresAt.withValue(ProcessInfo.processInfo.systemUptime + 3) {
+                        await pairing.cancelSession(host: cfg.hostAddress, httpsPort: ack.httpsPort, serverCertPEM: record.serverCertPEM)
+                    }
+                }.value
                 return
             }
             let normalizedRTSP = ScopeNormalizer.normalizeRTSPURL(launch.rtspSessionUrl, localInterface: effCfg.localInterface)
@@ -383,7 +407,7 @@ public final class SessionCoordinator: @unchecked Sendable {
                 streamLifecycleQueue.async {
                     let ok = self.isCurrentGeneration(generation) && self.onStartStream(normalizedRTSP, launch, effCfg)
                     self.lock.lock()
-                    let current = generation == self.sessionGeneration
+                    let current = generation == self.sessionGeneration && !self.expired
                     if current && ok { self.streamStarted = true }
                     self.lock.unlock()
                     if ok && !current { self.onStopStream() }
@@ -391,7 +415,12 @@ public final class SessionCoordinator: @unchecked Sendable {
                 }
             }
             guard isCurrentGeneration(generation) else {
-                await pairing.cancelSession(host: cfg.hostAddress, httpsPort: ack.httpsPort, serverCertPEM: record.serverCertPEM)
+                // Remote cleanup must survive cancellation of the expired launch task.
+                await Task { [pairing] in
+                    await RequestBudget.$expiresAt.withValue(ProcessInfo.processInfo.systemUptime + 3) {
+                        await pairing.cancelSession(host: cfg.hostAddress, httpsPort: ack.httpsPort, serverCertPEM: record.serverCertPEM)
+                    }
+                }.value
                 return
             }
             complete(generation, started: started, reason: fellBack ? "stream_started_fallback:\(effW)x\(effH)@\(effFps)" : "stream_started")
@@ -405,11 +434,11 @@ public final class SessionCoordinator: @unchecked Sendable {
     private func complete(_ gen: UInt64, started: Bool, reason: String) {
         lock.lock()
         defer { lock.unlock() }
-        guard sessionGeneration == gen else { return }
+        guard sessionGeneration == gen && !expired else { return }
         launchInFlight = false
         if started {
             attempts = 0
-            retryStart = nil
+            endRetry()
             setState(.streaming, reason: reason)
         } else if attempts > 0 {
             handleStreamTerminated(reason: reason)
@@ -436,14 +465,27 @@ public final class SessionCoordinator: @unchecked Sendable {
         heartbeat.sendByeAndStop()
         display.clearDisplayImmediate(reason: reason)
         guard autoReconnectEnabled else {
+            endRetry()
             activeConfig = nil
             setState(.idle, reason: reason)
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
-        if retryStart == nil { retryStart = now }
+        if retryStart == nil {
+            retryStart = now
+            let hard = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                if self.retryStart == now {
+                    self.faultAndStopHeartbeat(reason: "reconnect_exhausted")
+                }
+            }
+            reconnectHardDeadline = hard
+            DispatchQueue.global().asyncAfter(deadline: .now() + maxReconnectDuration, execute: hard)
+        }
         let delay = [1.0, 2, 4, 6, 8][min(attempts, 4)]
-        guard attempts < 8, now + delay - (retryStart ?? now) <= 60 else {
+        guard attempts < 8, !expired else {
             faultAndStopHeartbeat(reason: "reconnect_exhausted")
             return
         }

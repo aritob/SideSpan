@@ -207,7 +207,7 @@ public static unsafe class DisplayTopology
             string side,
             uint width,
             uint height,
-            uint hz)
+            uint hz, DisplayModeSnapshot? original = null)
     {
         var usedAdapterSources = new HashSet<(long, int, uint)>(
             basePaths.Select(p => ((long)p.sourceInfo.adapterId.LowPart, p.sourceInfo.adapterId.HighPart, p.sourceInfo.id)));
@@ -243,7 +243,9 @@ public static unsafe class DisplayTopology
         path.flags = PathActiveFlag;
         path.targetInfo.scaling = DISPLAYCONFIG_SCALING.DISPLAYCONFIG_SCALING_IDENTITY;
         path.targetInfo.rotation = DISPLAYCONFIG_ROTATION.DISPLAYCONFIG_ROTATION_IDENTITY;
-        path.targetInfo.refreshRate = new DISPLAYCONFIG_RATIONAL { Numerator = hz, Denominator = 1 };
+        var rate = original == null ? new DISPLAYCONFIG_RATIONAL { Numerator = hz, Denominator = 1 }
+            : new DISPLAYCONFIG_RATIONAL { Numerator = (uint)Math.Round(original.RefreshHz * 1000), Denominator = 1000 };
+        path.targetInfo.refreshRate = rate;
         path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING.DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
 
         uint srcIdx = (uint)newModes.Count;
@@ -259,13 +261,13 @@ public static unsafe class DisplayTopology
                     width = width,
                     height = height,
                     pixelFormat = DISPLAYCONFIG_PIXELFORMAT.DISPLAYCONFIG_PIXELFORMAT_32BPP,
-                    position = new POINTL { x = posX, y = primaryY }
+                    position = new POINTL { x = original?.PositionX ?? posX, y = original?.PositionY ?? primaryY }
                 }
             }
         });
 
         uint tgtIdx = (uint)newModes.Count;
-        ulong pixelRate = (ulong)width * height * hz;
+        ulong pixelRate = (ulong)width * height * rate.Numerator / rate.Denominator;
         newModes.Add(new DISPLAYCONFIG_MODE_INFO
         {
             infoType = DISPLAYCONFIG_MODE_INFO_TYPE.DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
@@ -278,8 +280,8 @@ public static unsafe class DisplayTopology
                     targetVideoSignalInfo = new DISPLAYCONFIG_VIDEO_SIGNAL_INFO
                     {
                         pixelRate = pixelRate,
-                        hSyncFreq = new DISPLAYCONFIG_RATIONAL { Numerator = height * hz, Denominator = 1 },
-                        vSyncFreq = new DISPLAYCONFIG_RATIONAL { Numerator = hz, Denominator = 1 },
+                        hSyncFreq = new DISPLAYCONFIG_RATIONAL { Numerator = height * rate.Numerator, Denominator = rate.Denominator },
+                        vSyncFreq = rate,
                         activeSize = new DISPLAYCONFIG_2DREGION { cx = width, cy = height },
                         totalSize = new DISPLAYCONFIG_2DREGION { cx = width, cy = height },
                         scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING.DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE

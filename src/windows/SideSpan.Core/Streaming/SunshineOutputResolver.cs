@@ -75,8 +75,7 @@ public static partial class SunshineOutputResolver
         foreach (Match cm in ConfiguredOutputRegex().Matches(logSlice))
         {
             string val = cm.Groups["val"].Value.Trim();
-            if (!string.IsNullOrWhiteSpace(val))
-                configured = val;
+            configured = val;
         }
 
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -105,7 +104,7 @@ public static partial class SunshineOutputResolver
     /// <summary>
     /// Verifies in the CURRENT launch's log slice that:
     /// 1) Sunshine enumerated `liveGdiName` with a valid `{GUID}`.
-    /// 2) If `expectedOutputGuid` was specified, it matches that `{GUID}` (and matches logged `config: 'output_name'` if present).
+    /// 2) The configured output is a valid GUID matching the mapping and any expected GUID.
     /// Returns the verified `{GUID}` or null.
     /// </summary>
     public static string? TryVerifyBoundGuidInLogSlice(
@@ -131,21 +130,15 @@ public static partial class SunshineOutputResolver
         if (!snap.DisplayNameToGuid.TryGetValue(key, out string? actualGuid) || !IsGuidDeviceId(actualGuid))
             return null;
 
+        if (!IsGuidDeviceId(snap.ConfiguredOutputName) ||
+            !string.Equals(snap.ConfiguredOutputName, actualGuid, StringComparison.OrdinalIgnoreCase))
+            return null;
+
         if (!string.IsNullOrWhiteSpace(expectedOutputGuid))
         {
             if (!IsGuidDeviceId(expectedOutputGuid))
                 return null;
             if (!string.Equals(actualGuid, expectedOutputGuid.Trim(), StringComparison.OrdinalIgnoreCase))
-                return null;
-            if (!string.IsNullOrWhiteSpace(snap.ConfiguredOutputName) &&
-                !string.Equals(snap.ConfiguredOutputName, expectedOutputGuid.Trim(), StringComparison.OrdinalIgnoreCase))
-                return null;
-        }
-        else
-        {
-            // When launched without an explicit output_name, we must still check that Sunshine didn't silently bind a DIFFERENT display.
-            if (string.IsNullOrWhiteSpace(snap.ConfiguredOutputName) ||
-                !string.Equals(snap.ConfiguredOutputName, actualGuid, StringComparison.OrdinalIgnoreCase))
                 return null;
         }
 
@@ -199,7 +192,7 @@ public static partial class SunshineOutputResolver
         return lastMatch;
     }
 
-    [GeneratedRegex(@"config:\s*'output_name'\s*=\s*(?<val>[^\r\n]+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"config:[ \t]*'output_name'[ \t]*=[ \t]*(?<val>[^\r\n]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ConfiguredOutputRegex();
 
     [GeneratedRegex("\"device_id\"\\s*:\\s*\"(?<id>\\{[^}]+\\})\"\\s*,\\s*\"display_name\"\\s*:\\s*\"(?<disp>[^\"]+)\"", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

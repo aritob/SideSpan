@@ -125,6 +125,10 @@ public enum PairError: LocalizedError {
     }
 }
 
+enum RequestBudget {
+    @TaskLocal static var expiresAt: TimeInterval?
+}
+
 public protocol PairingClientProtocol: AnyObject {
     func fetchServerInfo(host: String, httpPort: Int) async throws -> ServerInfo
     func fetchAppList(host: String, httpsPort: Int, serverCertPEM: Data) async throws -> [AppEntry]
@@ -634,7 +638,13 @@ public final class PairingStore: PairingClientProtocol {
 
     private func httpGet(_ urlString: String, session: URLSession) async throws -> Data {
         guard let url = URL(string: urlString) else { throw PairError.protocolError("Invalid URL") }
-        let (data, response) = try await session.data(from: url)
+        try Task.checkCancellation()
+        let remaining = RequestBudget.expiresAt.map { $0 - ProcessInfo.processInfo.systemUptime } ?? .infinity
+        guard remaining > 0 else { throw CancellationError() }
+        let limit = url.path == "/serverinfo" ? 15 : session.configuration.timeoutIntervalForRequest
+        let request = URLRequest(url: url, timeoutInterval: min(limit, remaining))
+        // Foundation propagates cancellation to the underlying data task.
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw PairError.protocolError("Non-HTTP response") }
         switch http.statusCode {
         case 200..<300: return data

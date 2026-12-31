@@ -8,6 +8,19 @@ namespace SideSpan.Core.Tests;
 public sealed class MdnsAdvertiserTests
 {
     [Fact]
+    public void IPv6OnlyHostRespondsToAAAA()
+    {
+        var label = MdnsAdvertiser.HostLabel("test_pc");
+        Assert.Equal("test-pc", label);
+        var address = IPAddress.Parse("fe80::1234%21");
+        var host = label + ".local";
+        byte[] query = [0,0,0,0,0,1,0,0,0,0,0,0,7,..Encoding.ASCII.GetBytes(label),5,..Encoding.ASCII.GetBytes("local"),0,0,28,0,1];
+        Assert.True(MdnsAdvertiser.IsMatchingQuery(query, query.Length, "test", host, out _));
+        var reply = MdnsAdvertiser.BuildAnnouncement("test", MdnsAdvertiser.ServiceType, host, 48989, 48984, 48995, "uuid", null, address);
+        Assert.True(reply.AsSpan().IndexOf(address.GetAddressBytes()) >= 0);
+    }
+
+    [Fact]
     public void BuildAnnouncement_ContainsNoSecretsAndIncludesAddresses()
     {
         byte[] pkt = MdnsAdvertiser.BuildAnnouncement(

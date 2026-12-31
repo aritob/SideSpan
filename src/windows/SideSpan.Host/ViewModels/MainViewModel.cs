@@ -79,6 +79,7 @@ public sealed class HostUiState
     public DiagnosticLogger Logger => _logger;
     public bool IsIsolated => _isIsolated;
     public string AppVersionText => $"v{typeof(HostUiState).Assembly.GetName().Version?.ToString(3) ?? "1.1.0"}";
+    public string DirectMdnsHostName => MdnsAdvertiser.HostLabel(Environment.MachineName) + ".local";
     public string? DirectIPv4 => _directIPv4;
     public string? DirectIPv6LinkLocal { get; private set; }
     public System.Net.IPAddress? IPv4Mask { get; private set; }
@@ -155,12 +156,36 @@ public sealed class HostUiState
         _onThemeChanged(normalized);
     }
 
+    private void RefreshDisplay()
+    {
+        try
+        {
+            var all = DisplayTopology.Enumerate(activeOnly: false);
+            var vdd = all.OrderByDescending(e => e.IsActive).FirstOrDefault(DisplayManager.BuildMatcher(null, null));
+            _vddDetected = vdd != null;
+            _vddActive = vdd?.IsActive ?? false;
+            _vddFriendly = vdd?.FriendlyName ?? "Virtual Display Driver (MttVDD)";
+            if (vdd != null && vdd.IsActive && vdd.Width > 0 && vdd.Height > 0)
+                _activeModeTag = $"{vdd.Width}×{vdd.Height} @ {Math.Round(vdd.RefreshHz):0}Hz";
+            else
+                _activeModeTag = "2560×1600 @ 60Hz";
+        }
+        catch (Exception ex) { _logger.Warn("UI", ex.Message); }
+    }
+
+    public void RefreshDisplaySnapshot()
+    {
+        RefreshDisplay();
+        RaiseSnapshot();
+    }
+
     public void ApplyHostState(HostState state, string reason, string? mode = null)
     {
         _state = state;
         if (state is HostState.Streaming or HostState.WaitingForMac)
             _activeModeTag = mode ?? "2560×1600 @ 60Hz";
         _stateReason = reason;
+        RefreshDisplay();
         RaiseSnapshot();
     }
 
@@ -210,13 +235,7 @@ public sealed class HostUiState
                 _adapterIPv6 = "无";
             }
 
-            var all = DisplayTopology.Enumerate(activeOnly: false);
-            var vdd = all.FirstOrDefault(DisplayManager.BuildMatcher(null, null));
-            _vddDetected = vdd != null;
-            _vddActive = vdd?.IsActive ?? false;
-            _vddFriendly = vdd?.FriendlyName ?? "Virtual Display Driver (MttVDD)";
-            if (vdd != null && vdd.IsActive && vdd.Width > 0 && vdd.Height > 0)
-                _activeModeTag = $"{vdd.Width}×{vdd.Height} @ {Math.Round(vdd.RefreshHz):0}Hz";
+            RefreshDisplay();
         }
         catch (Exception ex)
         {

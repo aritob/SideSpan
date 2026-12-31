@@ -46,6 +46,7 @@ public enum DisplayRestoreStatus
     OrphanVddDeactivated,
     NothingToRestore,
     SkippedNotOwned,
+    TargetUnverified,
     Failed
 }
 
@@ -55,7 +56,7 @@ public sealed record DisplayRestoreResult(
     int RescuedWindows,
     bool PersistedToDatabase)
 {
-    public bool IsOk => Status != DisplayRestoreStatus.Failed;
+    public bool IsOk => Status is not (DisplayRestoreStatus.Failed or DisplayRestoreStatus.TargetUnverified);
 }
 
 /// <summary>
@@ -75,7 +76,14 @@ public sealed record RecoveryMarker(
     int? SunshinePid,
     bool OwnedVddActivation = true,
     string? PrivateSunshineExePath = null,
-    DateTimeOffset? PrivateSunshineStartTimeUtc = null);
+    DateTimeOffset? PrivateSunshineStartTimeUtc = null,
+    DisplayModeSnapshot? PreExistingTargetMode = null,
+    bool ModifiedPreExistingTarget = false);
+
+public sealed record DisplayModeSnapshot(uint Width, uint Height, double RefreshHz, int PositionX, int PositionY)
+{
+    public static DisplayModeSnapshot From(DisplayEntry e) => new(e.Width, e.Height, e.RefreshHz, e.PositionX, e.PositionY);
+}
 
 public sealed record DisplayEnableOptions(
     string? TargetMonitorDevicePath = null,
@@ -122,7 +130,7 @@ public interface IDisplayManager
     DisplayEnableResult EnsureVirtualDisplayActive(DisplayEnableOptions options);
     RecoveryMarker CreateMarkerForTarget(DisplayEntry target, bool sunshineManaged, int? sunshinePid);
     SemanticRestoreResult RestoreFromMarker(RecoveryMarker marker, bool rescueWindows = true);
-    DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? matchSubstring = null, bool rescueWindows = true);
+    DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true);
     RecoveryMarker? TryReadRecoveryMarker();
     void WriteRecoveryMarker(RecoveryMarker marker);
     void DeleteRecoveryMarker();
