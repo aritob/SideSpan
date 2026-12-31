@@ -19,6 +19,10 @@ public sealed class SunshineConfigBuilderTests : IDisposable
 
         Assert.Contains("port = 48989", cfg);
         Assert.Contains("address_family = both", cfg);
+        var lines = cfg.Split(Environment.NewLine);
+        Assert.Contains("system_tray = disabled", lines);
+        Assert.Contains("update_check_interval = 0", lines);
+        Assert.Contains("notify_pre_releases = disabled", lines);
         Assert.Contains("dd_configuration_option = disabled", cfg);
         Assert.Contains("dd_config_revert_on_disconnect = disabled", cfg);
         Assert.Contains("upnp = disabled", cfg);

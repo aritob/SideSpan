@@ -48,6 +48,9 @@ public static class SunshineConfigBuilder
         sb.AppendLine($"cert = {Path.Combine(paths.SunshineCredentialsDirectory, "cacert.pem")}");
         sb.AppendLine($"log_path = {paths.SunshineLogPath}");
         sb.AppendLine("min_log_level = info");
+        sb.AppendLine("system_tray = disabled");
+        sb.AppendLine("update_check_interval = 0");
+        sb.AppendLine("notify_pre_releases = disabled");
 
         // Sole layout owner rule: disable Sunshine's own display switching & revert so DisplayManager stays authoritative.
         sb.AppendLine("dd_configuration_option = disabled");
