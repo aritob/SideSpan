@@ -6,6 +6,9 @@ public struct AutoConnectPolicy {
     public private(set) var isSystemSleepingOrWaking = false
     private var absentSince: [String: TimeInterval] = [:]
     private var awaitingObservation = Set<String>()
+    // nil before the first sleep. A resumed session can be cancelled before
+    // the new browser delivers even its first (possibly empty) snapshot.
+    private var wakeHosts: Set<String>?
     private var sleeping = false
     public private(set) var generation: UInt64 = 0
 
@@ -14,6 +17,9 @@ public struct AutoConnectPolicy {
     public mutating func suppress(_ uuid: String) {
         guard !uuid.isEmpty else { return }
         suppressedAutoConnectUuids.insert(uuid)
+        if let wakeHosts = wakeHosts, !wakeHosts.contains(uuid) {
+            awaitingObservation.insert(uuid)
+        }
         absentSince.removeValue(forKey: uuid)
     }
 
@@ -32,6 +38,7 @@ public struct AutoConnectPolicy {
     public mutating func willSleep() {
         generation &+= 1
         sleeping = true
+        wakeHosts = []
         isSystemSleepingOrWaking = true
         absentSince.removeAll()
         awaitingObservation = suppressedAutoConnectUuids
@@ -56,6 +63,7 @@ public struct AutoConnectPolicy {
     /// Only a fresh browser snapshot can confirm presence after sleep.
     public mutating func observed(_ present: Set<String>) {
         guard !sleeping else { return }
+        if wakeHosts != nil { wakeHosts = present }
         if isSystemSleepingOrWaking {
             awaitingObservation = suppressedAutoConnectUuids.subtracting(present)
         } else {

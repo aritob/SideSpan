@@ -32,6 +32,7 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         public bool EnableSucceeds { get; set; } = true;
         public bool ThrowRestore, FailDelete;
         public RecoveryMarker? FailedEnable;
+        public DisplayEnableResult? BlockedEnable;
         public bool RestoreSucceeds { get; set; } = true;
         public bool ThrowOnStaleRecovery { get; set; }
         public bool IsActive { get; set; }
@@ -56,6 +57,7 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
             LastOptions = options;
             EnableCalls++;
             OrderLog.Add("display_enable");
+            if (BlockedEnable != null) return BlockedEnable;
             if (FailedEnable != null)
             {
                 StoredMarker = FailedEnable;
@@ -85,8 +87,11 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
             return new SemanticRestoreResult(true, 0, 0, 50, false, 165.04, [], "ok", DisplayRestoreStatus.Restored, true);
         }
 
-        public DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true)
+        public DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true, HashSet<string>? protectedPaths = null)
         {
+            if (protectedPaths is { Count: > 0 } &&
+                DisplayManager.CheckOrphanProtection(Snapshot([Physical, .. EnumerateActive()]), protectedPaths) is { } blocked)
+                return blocked;
             OrphanCleanupCalls++;
             if (!HasOrphanVdd)
                 return new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "当前未检测到启用中的虚拟副屏，无需恢复。", 0, false);
@@ -542,6 +547,252 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         Assert.True(store.TryRead().Matches(marker));
         Assert.True(manager.RestoreFromMarker(marker, false).Success);
         Assert.Equal(1, applies);
+    }
+
+    private static DisplayEntry Unknown => FakeDisplayManager.MakeTarget("") with
+    {
+        FriendlyName = "", EdidManufactureId = 0, EdidProductCodeId = 0, PathIndex = 1
+    };
+
+    private static DisplayEntry Physical => FakeDisplayManager.MakeTarget("panel") with
+    {
+        IsPrimary = true, FriendlyName = "Panel", PositionX = 0
+    };
+
+    private static DisplaySnapshot Snapshot(params DisplayEntry[] entries) =>
+        new(entries, new Windows.Win32.Devices.Display.DISPLAYCONFIG_PATH_INFO[entries.Length], []);
+
+    [Theory]
+    [InlineData("mixed")]
+    [InlineData("only")]
+    [InlineData("physical_unknown")]
+    [InlineData("after")]
+    public void UnknownIdentityCannotCompleteRestore(string scenario)
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "restore.json"));
+        var target = FakeDisplayManager.MakeTarget() with { PathIndex = 1 };
+        var marker = DisplayManager.BuildMarkerFromSnapshot([Physical], target, true, false, null);
+        store.WriteAtomic(marker);
+        var original = File.ReadAllBytes(store.MarkerPath);
+        int calls = 0, rescues = 0;
+        var live = scenario switch
+        {
+            "only" => Snapshot(Unknown),
+            "physical_unknown" => Snapshot(Unknown, target),
+            "after" => Snapshot(Physical, target),
+            _ => Snapshot(Physical, Unknown)
+        };
+        var dm = new DisplayManager(store)
+        {
+            Query = _ => live,
+            Apply = (_, _, _) => { calls++; live = Snapshot(Physical, Unknown); return (0, 0); },
+            Rescue = () => { rescues++; return []; }
+        };
+        Assert.False(dm.RestoreFromMarker(marker, false).Success);
+        Assert.Equal(original, File.ReadAllBytes(store.MarkerPath));
+        Assert.NotNull(dm.EnsureVirtualDisplayActive(new()).BlockedBy);
+        Assert.Equal(scenario == "after" ? 1 : 0, calls);
+        Assert.Equal(0, rescues);
+        live = Snapshot(Physical);
+        Assert.True(dm.RestoreFromMarker(marker, false).Success);
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+        Assert.Equal(scenario == "after" ? 1 : 0, calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SnapshotWriteBlockedProtectsExistingTarget(bool sameMode)
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "save.json"));
+        var target = FakeDisplayManager.MakeTarget() with { PathIndex = 1, Width = sameMode ? 2560u : 1920u };
+        int calls = 0;
+        var dm = new DisplayManager(store)
+        {
+            Query = _ => Snapshot(Physical, target),
+            Apply = (_, _, _) => { calls++; return (0, 0); }
+        };
+        using var claim = File.Open(store.MarkerPath + ".lock", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        var blocked = dm.EnsureVirtualDisplayActive(new());
+        Assert.NotNull(blocked.BlockedBy);
+        Assert.Null(blocked.PreActivationMarker);
+        var display = new FakeDisplayManager { BlockedEnable = blocked, IsActive = true, HasOrphanVdd = true };
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(display, new FakeStreamHost(display.OrderLog, NewLogPath()), hb, new CoordinatorOptions("HOST"));
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true, "A");
+        await WaitUntilAsync(() => coord.State == HostState.Faulted);
+        Assert.Equal(HostState.Faulted, coord.State);
+        Assert.False((await hb.SendHbAsync(2, true, "B"))!.VddActive);
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal(DisplayRestoreStatus.SkippedNotOwned, (await coord.RestorePrimaryAsync()).Status);
+        Assert.Equal(0, display.OrphanCleanupCalls);
+        Assert.Equal(0, display.RestoreCalls);
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task UnverifiedHistoryBlocksAckUntilPhysicalOnlyRetry()
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "history.json"));
+        var marker = DisplayManager.BuildMarkerFromSnapshot([Physical], FakeDisplayManager.MakeTarget(), true, false, null)
+            with { OwnerPid = int.MaxValue };
+        store.WriteAtomic(marker);
+        var bytes = File.ReadAllBytes(store.MarkerPath);
+        var live = Snapshot(Physical, Unknown);
+        int calls = 0;
+        var manager = new DisplayManager(store)
+        {
+            Query = _ => live, Apply = (_, _, _) => { calls++; return (0, 0); }, Rescue = () => []
+        };
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(manager, new FakeStreamHost([], NewLogPath()), hb, new CoordinatorOptions("HOST"));
+        await coord.StartAsync();
+        Assert.Equal(HostState.Faulted, coord.State);
+        Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+        var ack = await hb.SendHbAsync(1, true, "A");
+        Assert.False(ack!.VddActive || ack.StreamReady);
+        Assert.Equal(bytes, File.ReadAllBytes(store.MarkerPath));
+        live = Snapshot(Physical, Unknown with { IsActive = false });
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal(HostState.WaitingForMac, coord.State);
+        Assert.Equal(0, calls);
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OrphanSnapshotProtectsUntilConfirmedOff(bool unknownAfter)
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "orphan.json"));
+        var target = FakeDisplayManager.MakeTarget() with { PathIndex = 1 };
+        var live = Snapshot(Physical, Unknown);
+        int calls = 0;
+        var dm = new DisplayManager(store)
+        {
+            Query = _ => live,
+            Apply = (_, _, _) => { calls++; live = unknownAfter ? Snapshot(Physical, Unknown) : Snapshot(Physical); return (0, 0); }
+        };
+        HashSet<string> paths = [VddPath];
+        DisplayRestoreResult Check() => dm.TryDeactivateOrphanVirtualDisplay(rescueWindows: false, protectedPaths: paths);
+        Assert.Equal(DisplayRestoreStatus.TargetUnverified, Check().Status);
+        Assert.Contains(VddPath, paths);
+        live = Snapshot(Physical, target);
+        Assert.Equal(DisplayRestoreStatus.SkippedNotOwned, Check().Status);
+        Assert.Equal(DisplayRestoreStatus.SkippedNotOwned, Check().Status);
+        live = Snapshot(Physical);
+        Assert.Equal(DisplayRestoreStatus.NothingToRestore, Check().Status);
+        Assert.Empty(paths);
+        live = Snapshot(Unknown, target);
+        Assert.False(Check().IsOk);
+        Assert.Equal(0, calls);
+        live = Snapshot(Physical, target);
+        Assert.Equal(!unknownAfter, Check().IsOk);
+        live = Snapshot(Physical);
+        Assert.True(Check().IsOk);
+        Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData("lock", true)]
+    [InlineData("lock", false)]
+    [InlineData("denied", true)]
+    [InlineData("denied", false)]
+    [InlineData("conflict", true)]
+    [InlineData("conflict", false)]
+    public async Task SnapshotWriteBlockedEndToEnd(string fault, bool sameMode)
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "record.json"));
+        var user = FakeDisplayManager.MakeTarget() with
+        {
+            PathIndex = 1, SourceId = 1, Width = sameMode ? 2560u : 1920u, PositionX = -2560
+        };
+        var current = user;
+        var other = DisplayManager.BuildMarkerFromSnapshot([Physical], FakeDisplayManager.MakeTarget("other"), true, false, null);
+        int calls = 0, saves = 0;
+        bool unknown = false, inject = true;
+        byte[]? competing = null;
+        using var claim = fault == "lock" ? File.Open(store.MarkerPath + ".lock", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None) : null;
+        var dm = new DisplayManager(store)
+        {
+            Query = _ => Snapshot(Physical, unknown ? Unknown : current),
+            CreateSnapshot = marker =>
+            {
+                saves++;
+                if (inject && fault == "denied") throw new UnauthorizedAccessException();
+                if (inject && fault == "conflict")
+                {
+                    store.WriteAtomic(other);
+                    competing = File.ReadAllBytes(store.MarkerPath);
+                }
+                store.WriteAtomic(marker);
+            },
+            Apply = (_, _, _) =>
+            {
+                calls++;
+                current = calls == 1 ? user with { Width = 2560, PositionX = 2560 } : user;
+                return (0, 0);
+            },
+            Rescue = () => []
+        };
+        var stream = new FakeStreamHost([], NewLogPath());
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(dm, stream, hb, new CoordinatorOptions("HOST"));
+        var reasons = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        coord.StateChanged += (_, change) => reasons.Enqueue(change.Reason);
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true, "A");
+        await WaitUntilAsync(() => reasons.Contains("snapshot_save_failed"));
+        Assert.Contains("snapshot_save_failed", reasons);
+        var ack = await hb.SendHbAsync(2, true, "B");
+        Assert.False(ack!.VddActive || ack.StreamReady);
+        Assert.Equal(1, saves);
+        if (fault == "conflict")
+        {
+            Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+            Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+            Assert.Equal(competing, File.ReadAllBytes(store.MarkerPath));
+            store.Delete(other); // simulated competing owner completes its own recovery
+        }
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        unknown = true;
+        Assert.Equal(DisplayRestoreStatus.TargetUnverified, (await coord.RestorePrimaryAsync()).Status);
+        unknown = false;
+        for (int i = 0; i < 2; i++)
+            Assert.Equal(DisplayRestoreStatus.SkippedNotOwned, (await coord.RestorePrimaryAsync()).Status);
+        Assert.Equal(0, stream.StartCalls);
+        Assert.Equal(0, calls);
+        Assert.Equal(user, current);
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+        claim?.Dispose();
+        inject = false;
+        await hb.SendHbAsync(1, true, "C");
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        Assert.True(coord.IsStreamReady);
+        Assert.False(store.TryRead().Marker!.OwnedVddActivation);
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal(user, current);
+        Assert.Equal(sameMode ? 0 : 2, calls);
+        Assert.Equal(DisplayRestoreStatus.SkippedNotOwned, (await coord.RestorePrimaryAsync()).Status);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UnknownIdentityOnlyBlocksActiveCandidates(bool active)
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "candidate.json"));
+        var target = FakeDisplayManager.MakeTarget() with { PathIndex = 1 };
+        var dm = new DisplayManager(store)
+        {
+            Query = flags => flags == Windows.Win32.Devices.Display.QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS
+                ? Snapshot(Physical, target) : Snapshot(Physical, target, Unknown with { IsActive = active, PathIndex = 2 }),
+            Apply = (_, _, _) => throw new InvalidOperationException("Unexpected application")
+        };
+        var result = dm.EnsureVirtualDisplayActive(new());
+        Assert.Equal(!active, result.Success);
+        Assert.Equal(active ? MarkerState.Missing : MarkerState.Valid, store.TryRead().State);
     }
 
     [Fact]

@@ -19,6 +19,7 @@ public sealed class DisplayManager : IDisplayManager
     private readonly DiagnosticLogger? _logger;
     private readonly object _lock = new();
 
+    internal Action<RecoveryMarker> CreateSnapshot { get; init; }
     internal Func<QUERY_DISPLAY_CONFIG_FLAGS, DisplaySnapshot> Query { get; init; } = DisplayTopology.QuerySnapshot;
     internal Func<DISPLAYCONFIG_PATH_INFO[], DISPLAYCONFIG_MODE_INFO[], SET_DISPLAY_CONFIG_FLAGS, (int, int)> Apply { get; init; }
         = (paths, modes, flags) => DisplayTopology.ValidateAndApply(paths, modes, flags, apply: true);
@@ -30,6 +31,7 @@ public sealed class DisplayManager : IDisplayManager
     public DisplayManager(RecoveryMarkerStore markerStore, DiagnosticLogger? logger = null)
     {
         _markerStore = markerStore;
+        CreateSnapshot = marker => markerStore.WriteAtomic(marker);
         _logger = logger;
     }
 
@@ -41,9 +43,11 @@ public sealed class DisplayManager : IDisplayManager
 
     public bool IsVirtualDisplayActive(string? monitorDevicePath = null, string? matchSubstring = null)
     {
-        var active = DisplayTopology.Enumerate(activeOnly: true);
+        var snapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+        if (!snapshot.HasKnownActiveTargets) throw new InvalidOperationException("无法确认活动显示路径。");
+        var active = snapshot.Displays;
         var matcher = BuildMatcher(monitorDevicePath, matchSubstring);
-        return active.Any(matcher);
+        return active.Any(e => e.IsActive && matcher(e));
     }
 
     public static bool IsLikelyVirtualDisplay(DisplayEntry entry)
@@ -136,7 +140,11 @@ public sealed class DisplayManager : IDisplayManager
 
             var matcher = BuildMatcher(options.TargetMonitorDevicePath, options.MatchSubstring);
             var activeSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+            if (!activeSnapshot.HasKnownActiveTargets)
+                return Blocked(prior) with { Message = "无法确认活动显示路径，请恢复主屏后重试。" };
             var allSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
+            if (!allSnapshot.HasKnownActiveTargets)
+                return Blocked(prior) with { Message = "无法确认活动显示路径，请恢复主屏后重试。" };
 
             var existingActive = DisplayTopology.SelectTargetCandidate(activeSnapshot.Paths, activeSnapshot, matcher);
             bool ownedBySession = existingActive == null;
@@ -170,7 +178,7 @@ public sealed class DisplayManager : IDisplayManager
             {
                 var preMarkerIdemp = BuildMarkerFromSnapshot(activeSnapshot.Displays, existingActive, ownedVddActivation: false, sunshineManaged: true, sunshinePid: null)
                     with { PreExistingTargetMode = DisplayModeSnapshot.From(existingActive) };
-                if (!TryCreateSnapshot(preMarkerIdemp)) return Blocked(_markerStore.TryRead());
+                if (TrySaveSnapshot(preMarkerIdemp) is { } failure) return failure;
                 _logger?.Debug("Display", $"Virtual display already active at matching mode (idempotent no-op): {existingActive.MonitorDevicePath} {existingActive.Width}x{existingActive.Height}@{existingActive.RefreshHz}Hz");
                 return new DisplayEnableResult(
                     Success: true,
@@ -193,7 +201,7 @@ public sealed class DisplayManager : IDisplayManager
             if (existingActive != null)
                 preMarker = preMarker with { PreExistingTargetMode = DisplayModeSnapshot.From(existingActive), ModifiedPreExistingTarget = true };
 
-            if (!TryCreateSnapshot(preMarker)) return Blocked(_markerStore.TryRead());
+            if (TrySaveSnapshot(preMarker) is { } saveFailure) return saveFailure;
             try
             {
                 return ApplyCandidates();
@@ -238,9 +246,9 @@ public sealed class DisplayManager : IDisplayManager
                             e.IsActive &&
                             ExactTarget(e));
 
-                        if (resolved == null)
+                        if (!afterSnapshot.HasKnownActiveTargets || resolved == null)
                         {
-                            _logger?.Error("Display", $"SetDisplayConfig returned 0 but target VDD '{target.MonitorDevicePath}' is NOT active after re-snapshot! Rolling back.");
+                            _logger?.Error("Display", "Cannot verify active display paths after SetDisplayConfig. Rolling back.");
                             return new DisplayEnableResult(
                                 Success: false,
                                 AlreadyActive: false,
@@ -292,7 +300,9 @@ public sealed class DisplayManager : IDisplayManager
         string? privateSunshineExePath = null,
         DateTimeOffset? privateSunshineStartTimeUtc = null)
     {
-        var active = DisplayTopology.Enumerate(activeOnly: true);
+        var snapshot = DisplayTopology.QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+        if (!snapshot.HasKnownActiveTargets) throw new InvalidOperationException("无法确认活动显示路径。");
+        var active = snapshot.Displays;
         return BuildMarkerFromSnapshot(active, target, ownedVddActivation, sunshineManaged, sunshinePid, privateSunshineExePath, privateSunshineStartTimeUtc);
     }
 
@@ -351,7 +361,18 @@ public sealed class DisplayManager : IDisplayManager
         return result with { ProtectedTarget = target.OwnedVddActivation ? null : target.TargetMonitorDevicePath };
     }
 
-    public DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true)
+    internal static DisplayRestoreResult? CheckOrphanProtection(DisplaySnapshot live, HashSet<string>? protectedPaths)
+    {
+        if (!live.HasKnownActiveTargets)
+            return new(DisplayRestoreStatus.TargetUnverified, "无法确认活动显示路径，已保留现有布局。", 0, false);
+        if (protectedPaths == null) return null;
+        protectedPaths.RemoveWhere(path => !live.Displays.Any(e => e.IsActive &&
+            path.Equals(e.MonitorDevicePath, StringComparison.OrdinalIgnoreCase)));
+        return protectedPaths.Count == 0 ? null :
+            new(DisplayRestoreStatus.SkippedNotOwned, "保留连接前已启用的虚拟屏。", 0, false);
+    }
+
+    public DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true, HashSet<string>? protectedPaths = null)
     {
         lock (_lock)
         {
@@ -359,6 +380,7 @@ public sealed class DisplayManager : IDisplayManager
             if (record.State != MarkerState.Missing) return Failure(record.Message).ToRestoreResult();
             var sw = Stopwatch.StartNew();
             var liveSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+            if (CheckOrphanProtection(liveSnapshot, protectedPaths) is { } blocked) return blocked;
             var matcher = BuildMatcher(null, matchSubstring);
 
             var activeVirtuals = liveSnapshot.Displays.Where(e => e.IsActive && matcher(e)).ToList();
@@ -376,7 +398,7 @@ public sealed class DisplayManager : IDisplayManager
                 return new DisplayRestoreResult(DisplayRestoreStatus.TargetUnverified,
                     "无法确认虚拟屏归属，已保留现有布局。" + string.Join("、", activeVirtuals.Select(e => e.FriendlyName)), 0, false);
             activeVirtuals = [selected];
-            var activePhysicals = liveSnapshot.Displays.Where(e => e.IsActive && !matcher(e)).ToList();
+            var activePhysicals = liveSnapshot.Displays.Where(e => e.IsActive && !matcher(e) && !IsLikelyVirtualDisplay(e)).ToList();
             if (activePhysicals.Count == 0)
             {
                 _logger?.Error("Display", "Refusing to deactivate orphan VDD: no active physical monitor remains.");
@@ -404,12 +426,14 @@ public sealed class DisplayManager : IDisplayManager
             if (valCode == 0 && appCode == 0 && rescueWindows)
             {
                 Thread.Sleep(200);
-                rescued.AddRange(WindowRescuer.RescueOffscreenWindows());
+                rescued.AddRange(Rescue());
             }
 
             var afterSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
             bool anyVirtualStillActive = afterSnapshot.Displays.Any(e => e.IsActive && string.Equals(e.MonitorDevicePath, selected.MonitorDevicePath, StringComparison.OrdinalIgnoreCase));
-            bool ok = valCode == 0 && appCode == 0 && !anyVirtualStillActive;
+            bool ok = valCode == 0 && appCode == 0 && !anyVirtualStillActive &&
+                afterSnapshot.HasKnownActiveTargets &&
+                afterSnapshot.Displays.Any(e => e.IsActive && !matcher(e) && !IsLikelyVirtualDisplay(e));
             int distinctRescued = rescued.Select(r => r.Handle).Distinct().Count();
 
             _logger?.Info("Display", $"Orphan VDD cleanup ok={ok} ms={sw.ElapsedMilliseconds} persisted={persisted} rescued={distinctRescued} stillActive={anyVirtualStillActive}");
@@ -458,8 +482,7 @@ public sealed class DisplayManager : IDisplayManager
         var sw = Stopwatch.StartNew();
         var liveSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
         var matching = liveSnapshot.Displays.Where(e => MatchesMarkerTarget(e, marker)).ToArray();
-        if (liveSnapshot.Displays.Count == 0 || liveSnapshot.Displays.Any(e =>
-            string.IsNullOrWhiteSpace(e.MonitorDevicePath) && IsLikelyVirtualDisplay(e)))
+        if (!liveSnapshot.HasKnownActiveTargets)
             return Failure("无法确认活动显示路径。");
         if (matching.Length > 1 || matching.Any(e => !IsLikelyVirtualDisplay(e)))
             return Failure("无法确认目标虚拟屏归属。");
@@ -481,11 +504,13 @@ public sealed class DisplayManager : IDisplayManager
                     liveSnapshot, Target, "right", original.Width, original.Height, (uint)Math.Round(original.RefreshHz), original);
                 (validate, apply, _) = ApplyWithOptionalPersist(next, parameters, persistToDatabase: false);
             }
-            var after = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS).Displays;
+            var verified = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+            if (!verified.HasKnownActiveTargets) return Failure("无法核验活动显示路径。");
+            var after = verified.Displays;
             var restored = after.FirstOrDefault(Target);
             bool success = validate == 0 && apply == 0 && restored != null && original.Matches(restored);
             return new SemanticRestoreResult(success, validate, apply, sw.ElapsedMilliseconds, restored != null,
-                after.FirstOrDefault(e => e.IsPrimary)?.RefreshHz ?? 0, success && rescueWindows ? WindowRescuer.RescueOffscreenWindows() : [],
+                after.FirstOrDefault(e => e.IsPrimary)?.RefreshHz ?? 0, success && rescueWindows ? Rescue() : [],
                 success ? "已还原原有虚拟屏的模式和位置。" : "无法确认原有虚拟屏模式，已保留恢复记录。",
                 success ? DisplayRestoreStatus.Restored : DisplayRestoreStatus.Failed);
         }
@@ -493,7 +518,7 @@ public sealed class DisplayManager : IDisplayManager
         if (skippedNotOwned)
         {
             var pri = liveSnapshot.Displays.FirstOrDefault(e => e.IsPrimary);
-            var rescuedSkip = rescueWindows ? WindowRescuer.RescueOffscreenWindows() : [];
+            var rescuedSkip = rescueWindows ? Rescue() : [];
             _logger?.Info("Display", $"Skipping VDD deactivation because session did not own activation (target={marker.TargetMonitorDevicePath}).");
             return new SemanticRestoreResult(
                 Success: true,
@@ -528,7 +553,7 @@ public sealed class DisplayManager : IDisplayManager
         }
 
         // Verify at least one active physical display remains in keep set before persisting removal.
-        bool hasActivePhysicalAfter = keepIndices.Any(i => !IsLikelyVirtualDisplay(liveSnapshot.Displays[i]));
+        bool hasActivePhysicalAfter = keepIndices.Any(i => liveSnapshot.Displays[i].IsActive && !IsLikelyVirtualDisplay(liveSnapshot.Displays[i]));
         if (!hasActivePhysicalAfter)
         {
             _logger?.Error("Display", "Refusing to deactivate target VDD because no active physical display would remain.");
@@ -568,7 +593,7 @@ public sealed class DisplayManager : IDisplayManager
         if (valCode == 0 && appCode == 0 && rescueWindows)
         {
             Thread.Sleep(200);
-            var afterRescue = WindowRescuer.RescueOffscreenWindows();
+            var afterRescue = Rescue();
             var seen = new HashSet<nint>(rescued.Select(r => r.Handle));
             foreach (var w in afterRescue)
                 if (seen.Add(w.Handle))
@@ -579,7 +604,7 @@ public sealed class DisplayManager : IDisplayManager
         bool targetStill = afterSnapshot.Displays.Any(e => e.IsActive && MatchesMarkerTarget(e, marker));
         var priAfter = afterSnapshot.Displays.FirstOrDefault(e => e.IsPrimary);
 
-        bool ok = valCode == 0 && appCode == 0 && !targetStill &&
+        bool ok = valCode == 0 && appCode == 0 && !targetStill && afterSnapshot.HasKnownActiveTargets &&
             afterSnapshot.Displays.Any(e => e.IsActive && !IsLikelyVirtualDisplay(e));
         var status = ok ? DisplayRestoreStatus.Restored : DisplayRestoreStatus.Failed;
 
@@ -630,13 +655,19 @@ public sealed class DisplayManager : IDisplayManager
     private static DisplayEnableResult Blocked(MarkerRead record) =>
         new(false, false, -1, -1, null, record.Message, BlockedBy: record);
 
-    private bool TryCreateSnapshot(RecoveryMarker marker)
+    private DisplayEnableResult? TrySaveSnapshot(RecoveryMarker marker)
     {
-        try { _markerStore.WriteAtomic(marker); return true; }
+        try { CreateSnapshot(marker); return null; }
         catch (Exception ex)
         {
             _logger?.Warn("Display", $"Snapshot not saved ({ex.GetType().Name})");
-            return false;
+            // No mutation took place. Keep the known ownership, never adopt a competing marker.
+            return Blocked(_markerStore.TryRead()) with
+            {
+                SnapshotSaveFailed = true,
+                Message = "显示快照保存失败，显示布局未改动。请点击「恢复主屏」重试。",
+                PreExistingTargetPath = marker.OwnedVddActivation ? null : marker.TargetMonitorDevicePath
+            };
         }
     }
 

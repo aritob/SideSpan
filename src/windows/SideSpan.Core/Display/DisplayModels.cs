@@ -109,7 +109,9 @@ public sealed record DisplayEnableResult(
     string Message,
     bool WasOwnedBySession = false,
     RecoveryMarker? PreActivationMarker = null,
-    MarkerRead? BlockedBy = null);
+    MarkerRead? BlockedBy = null,
+    string? PreExistingTargetPath = null,
+    bool SnapshotSaveFailed = false);
 
 public sealed record SemanticRestoreResult(
     bool Success,
@@ -139,7 +141,7 @@ public interface IDisplayManager
     DisplayEnableResult EnsureVirtualDisplayActive(DisplayEnableOptions options);
     RecoveryMarker CreateMarkerForTarget(DisplayEntry target, bool sunshineManaged, int? sunshinePid);
     SemanticRestoreResult RestoreFromMarker(RecoveryMarker marker, bool rescueWindows = true);
-    DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true);
+    DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true, HashSet<string>? protectedPaths = null);
     MarkerRead TryReadRecoveryMarker();
     void WriteRecoveryMarker(RecoveryMarker marker, RecoveryMarker expected);
     SemanticRestoreResult? RecoverStaleMarkerIfAny();

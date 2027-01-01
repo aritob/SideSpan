@@ -14,7 +14,13 @@ namespace SideSpan.Core.Display;
 internal sealed record DisplaySnapshot(
     IReadOnlyList<DisplayEntry> Displays,
     DISPLAYCONFIG_PATH_INFO[] Paths,
-    DISPLAYCONFIG_MODE_INFO[] Modes);
+    DISPLAYCONFIG_MODE_INFO[] Modes)
+{
+    // GetTargetName failure leaves an active path with no usable identity.
+    // An inactive candidate from QDC_ALL_PATHS is not evidence of a lost screen.
+    public bool HasKnownActiveTargets => Displays.Any(e => e.IsActive) &&
+        Displays.All(e => !e.IsActive || !string.IsNullOrWhiteSpace(e.MonitorDevicePath));
+}
 
 /// <summary>
 /// Thin, safe wrapper around Windows DisplayConfig APIs.

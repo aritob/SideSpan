@@ -259,6 +259,8 @@ public sealed class HostUiState
             HostState.Streaming => ("运行中", _activeModeTag, $"{_adapterName}已连接 · 扩展模式", true, false),
             HostState.ActivatingDisplay => ("正在准备副屏", "", "正在唤醒虚拟屏并绑定串流实例", false, true),
             HostState.Recovering => ("正在恢复主屏", "", "正在停止串流并拉回离屏窗口", false, true),
+            HostState.Faulted when _stateReason == "snapshot_save_failed" =>
+                ("显示快照保存失败", "", "显示布局未改动。请点击「恢复主屏」重试。", false, true),
             HostState.Faulted when _stateReason == "marker_damaged" =>
                 ("记录损坏", "", new MarkerRead(MarkerState.Damaged).Message, false, true),
             HostState.Faulted when _stateReason == "marker_unreadable" =>

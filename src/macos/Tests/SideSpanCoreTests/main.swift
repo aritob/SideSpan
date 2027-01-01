@@ -770,5 +770,67 @@ for entry in [ClientState.waitingForHostDisplay, .streaming, .reconnecting, .idl
     }
 }
 
+for cancel in [2.0, 9.0] {
+    for arrival in [15.0, 60.0] {
+        for emptySnapshot in [false, true] {
+            for hostStop in [false, true] {
+                var policy = AutoConnectPolicy()
+                let hb = MockHeartbeatTransport()
+                let coord = SessionCoordinator(pairing: MockPairingClient(), heartbeat: hb, display: MockVideoDisplay(),
+                    onStartStream: { _,_,_ in true }, onStopStream: {})
+                let cfg = SessionConnectConfig(hostAddress: "127.0.0.1", localInterface: "lo0", expectedHostUuid: "A")
+                coord.connect(config: cfg)
+                policy.willSleep()
+                coord.handleSystemWillSleep()
+                let token = policy.didWake()!
+                if policy.canResume(token, state: coord.state) { coord.resumeAfterWake(restore: true) }
+                expect(coord.state == .waitingForHostDisplay && hb.starts == 2, "Wake resumes pending session")
+                if emptySnapshot { policy.observed([]) }
+                if cancel > 8 { _ = policy.finishWake(token) }
+                if hostStop {
+                    hb.onEvent?(.vddLost(reason: "manual_restore"))
+                } else {
+                    coord.disconnect()
+                }
+                policy.suppress("A")
+                if cancel < 8 { _ = policy.finishWake(token) }
+                var transitions = 0
+                coord.onStateChanged = { _,_ in transitions += 1 }
+                let check = max(8, cancel)
+                _ = policy.updateHosts([], now: check)
+                if emptySnapshot { policy.observed([]) }
+                _ = policy.updateHosts([], now: check + 3)
+                policy.observed(["A"])
+                _ = policy.updateHosts(["A"], now: arrival)
+                if policy.allows("A") && coord.state == .idle { coord.connect(config: cfg) }
+                expect(coord.state == .idle && hb.starts == 2 && transitions == 0 && policy.allows("B"),
+                    "Wake cancellation \(cancel) first=\(arrival) empty=\(emptySnapshot) hostStop=\(hostStop)")
+                policy.observed([])
+                _ = policy.updateHosts([], now: arrival + 1)
+                _ = policy.updateHosts([], now: arrival + 4)
+                policy.observed(["A"])
+                expect(policy.allows("A"), "Confirmed reappearance permits later cable reconnect")
+                coord.disconnect()
+            }
+        }
+    }
+}
+
+do {
+    var p = AutoConnectPolicy()
+    p.willSleep()
+    let token = p.didWake()!
+    p.observed(["A"])
+    p.suppress("A")
+    _ = p.finishWake(token)
+    p.suppress("B")
+    p.observed([])
+    _ = p.updateHosts([], now: 10)
+    _ = p.updateHosts([], now: 13)
+    expect(p.allows("A") && !p.allows("B"), "Only previously observed host releases on loss")
+    p.resetSuppression()
+    expect(p.allows("B"), "Toggle restores eligibility after new wake cancellation")
+}
+
 print("=== SUMMARY: passed=\(passedCount) failed=\(failedCount) ===")
 exit(failedCount == 0 ? 0 : 1)

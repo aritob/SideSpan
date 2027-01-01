@@ -265,9 +265,11 @@ public sealed class SideSpanHostCoordinator : IDisposable
                 RefreshHz: reqFps > 0 ? reqFps : _options.RefreshHz);
 
             var enableRes = _displayManager.EnsureVirtualDisplayActive(enableOpts);
+            if (enableRes.PreExistingTargetPath is { } existing)
+                _protectedPaths.Add(existing);
             if (enableRes.BlockedBy is { } conflict)
             {
-                BlockRecovery(conflict);
+                BlockRecovery(conflict, enableRes.SnapshotSaveFailed ? "snapshot_save_failed" : null);
                 return;
             }
             _activeMarker = enableRes.PreActivationMarker;
@@ -548,13 +550,8 @@ public sealed class SideSpanHostCoordinator : IDisposable
                 if (!allowOrphanCleanup) return Nothing();
                 var record = _displayManager.TryReadRecoveryMarker();
                 if (record.State != MarkerState.Missing) return BlockRecovery(record);
-                var live = _displayManager.EnumerateActive();
-                _protectedPaths.RemoveWhere(path => !live.Any(e => e.IsActive &&
-                    path.Equals(e.MonitorDevicePath, StringComparison.OrdinalIgnoreCase)));
-                if (_protectedPaths.Count != 0)
-                    return new(DisplayRestoreStatus.SkippedNotOwned, "保留连接前已启用的虚拟屏。", 0, false);
                 var orphan = _displayManager.TryDeactivateOrphanVirtualDisplay(matchSubstring: _options.MatchSubstring,
-                    knownSideSpanMonitorPath: _cachedMonitorPath, rescueWindows: true);
+                    knownSideSpanMonitorPath: _cachedMonitorPath, rescueWindows: true, protectedPaths: _protectedPaths);
                 if (orphan.Status == DisplayRestoreStatus.OrphanVddDeactivated)
                     SetState(HostState.WaitingForMac, $"recovered:{reason}:orphan");
                 return orphan;
@@ -611,13 +608,13 @@ public sealed class SideSpanHostCoordinator : IDisposable
         return result?.ToRestoreResult() ?? Nothing();
     }
 
-    private DisplayRestoreResult BlockRecovery(MarkerRead? record = null)
+    private DisplayRestoreResult BlockRecovery(MarkerRead? record = null, string? reason = null)
     {
         _pendingStaleRecovery = true;
         Volatile.Write(ref _streamReady, false);
         Volatile.Write(ref _vddActive, false);
         record ??= new(MarkerState.Valid);
-        SetState(HostState.Faulted, record.Reason);
+        SetState(HostState.Faulted, reason ?? record.Reason);
         return new(DisplayRestoreStatus.Failed, record.Message, 0, false);
     }
 
