@@ -657,5 +657,31 @@ do {
            "Discovery removes unplugged host on next snapshot")
 }
 
+do {
+    var policy = AutoConnectPolicy()
+    policy.suppress("win")
+    policy.willSleep(active: false)
+    _ = policy.updateHosts([], now: 1)
+    _ = policy.updateHosts(["win"], now: 10)
+    expect(!policy.allows("win") && !policy.shouldResume(autoConnect: true), "Idle wake stays quiet")
+    policy.finishWake()
+    _ = policy.updateHosts(["win"], now: 11)
+    expect(!policy.allows("win"), "Sleep preserves manual disconnect")
+    _ = policy.updateHosts([], now: 12)
+    _ = policy.updateHosts(["win"], now: 14)
+    expect(!policy.allows("win"), "Short loss preserves suppression")
+    _ = policy.updateHosts([], now: 15)
+    _ = policy.updateHosts([], now: 18)
+    expect(policy.allows("win"), "Awake cable loss releases suppression")
+    policy.suppress("win")
+    policy.resetSuppression()
+    expect(policy.allows("win"), "Auto connect toggle permits immediate evaluation")
+    policy.willSleep(active: true)
+    expect(policy.shouldResume(autoConnect: true) && !policy.shouldResume(autoConnect: false), "Active wake respects preferences")
+    expect(!policy.allows("win"), "Discovery frozen during wake")
+    policy.finishWake()
+    expect(policy.allows("win"), "Discovery resumes after stabilization")
+}
+
 print("=== SUMMARY: passed=\(passedCount) failed=\(failedCount) ===")
 exit(failedCount == 0 ? 0 : 1)

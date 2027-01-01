@@ -85,7 +85,8 @@ public partial class App : Application
                 _mainWindow?.ApplyTheme(theme);
                 _trayMenu?.ApplyTheme(theme);
             },
-            onEnsurePairingReady: EnsurePairingHostReadyAsync);
+            onEnsurePairingReady: EnsurePairingHostReadyAsync,
+            getActiveTargetMonitorPath: () => _coordinator?.ActiveTargetMonitorPath);
 
         _mainWindow = new MainWindow(
             _uiState,
@@ -204,7 +205,7 @@ public partial class App : Application
             });
 
             _ = _coordinator.StartAsync();
-            _uiState.ApplyHostState(HostState.WaitingForMac, "services_started");
+
             _uiState.AdapterPreferenceChanged += RefreshAdapter;
             NetworkChange.NetworkAvailabilityChanged += OnNetworkAddressChanged;
             NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;

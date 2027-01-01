@@ -8,6 +8,47 @@ namespace SideSpan.Core.Tests;
 
 public sealed class HeartbeatServerTests
 {
+    [Theory]
+    [InlineData("bye")]
+    [InlineData("sleep")]
+    public async Task EndBeforeFirstHeartbeatDoesNotTakeOver(string endType)
+    {
+        using var server = new HeartbeatServer(IPAddress.Loopback, IPAddress.IPv6Loopback, 0);
+        using var v4 = new UdpClient(AddressFamily.InterNetwork);
+        using var v6 = new UdpClient(AddressFamily.InterNetworkV6);
+        var seen = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        server.HeartbeatReceived += e => {
+            seen.Enqueue(e.Packet.SessionId);
+            return Task.FromResult<HeartbeatAckPayload?>(new(e.Packet.Seq, false, false, 1, 2, "host", "waiting"));
+        };
+        server.ByeReceived += e => { seen.Enqueue("bye"); return Task.CompletedTask; };
+        server.SleepReceived += e => { seen.Enqueue("sleep"); return Task.CompletedTask; };
+        server.Start();
+        async Task Send(string type, string id, int seq, bool six = false, bool ack = false)
+        {
+            var sock = six ? v6 : v4;
+            var ep = six ? new IPEndPoint(IPAddress.IPv6Loopback, server.BoundPortV6) : new IPEndPoint(IPAddress.Loopback, server.BoundPortV4);
+            await sock.SendAsync(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { type, sessionId = id, seq, wantStream = true }), ep);
+            if (ack) await sock.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        await Send(endType, "C", 0);
+        await Task.Delay(50);
+        await Send("hb", "B", 0, ack: true);
+        await Send("hb", "C", 0, six: true);
+        foreach (var type in new[] { "hb", "bye", "sleep" })
+        {
+            await Send(type, "", 0);
+            await Send(type, "  \t", 0);
+            await v4.SendAsync(Encoding.UTF8.GetBytes($$"""{"type":"{{type}}","wantStream":true}"""),
+                new IPEndPoint(IPAddress.Loopback, server.BoundPortV4));
+        }
+        await Send("hb", "B", 1, ack: true);
+        await Send(endType, "C", 2);
+        await Send(endType, "C", 2);
+        await Send("hb", "D", 1, six: true, ack: true);
+        Assert.Equal(new[] { "B", "B", "D" }, seen.ToArray());
+    }
+
     [Fact]
     public async Task ClosedSessionsCannotRetakePeer()
     {

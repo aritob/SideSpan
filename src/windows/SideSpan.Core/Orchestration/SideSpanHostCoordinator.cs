@@ -57,6 +57,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
     private HostState _state = HostState.Idle;
     private RecoveryMarker? _activeMarker;
+    private volatile bool _pendingStaleRecovery = true;
     private string? _activeTargetPath;
     private string? _cachedMonitorPath;
     private string? _cachedOutputGuid;
@@ -74,6 +75,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private uint _requestedHeight;
     private uint _requestedFps;
     private CancellationTokenSource? _activationCts;
+    public string? ActiveTargetMonitorPath => Volatile.Read(ref _activeTargetPath);
     public string? ActiveMode => _activeWidth.HasValue ? $"{_activeWidth}×{_activeHeight} @ {_activeFps}Hz" : null;
     private int? _activeWidth;
     private int? _activeHeight;
@@ -114,11 +116,27 @@ public sealed class SideSpanHostCoordinator : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var recovered = _displayManager.RecoverStaleMarkerIfAny();
+        SemanticRestoreResult? recovered;
+        try
+        {
+            recovered = _displayManager.RecoverStaleMarkerIfAny();
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error("Coordinator", "Startup recovery failed", ex);
+            _activeMarker = _displayManager.TryReadRecoveryMarker();
+            SetState(HostState.Faulted, "stale_recovery_failed");
+            return Task.CompletedTask;
+        }
         if (recovered != null)
             _logger?.Info("Coordinator", $"Startup stale recovery ok={recovered.Success} msg={recovered.Message}");
 
-        SetState(HostState.WaitingForMac, "coordinator_started");
+        _activeMarker = _displayManager.TryReadRecoveryMarker();
+        _pendingStaleRecovery = recovered is { Success: false } || _activeMarker != null;
+        if (_pendingStaleRecovery)
+            SetState(HostState.Faulted, "stale_recovery_failed");
+        else
+            SetState(HostState.WaitingForMac, "coordinator_started");
 
         _patrolCts = new CancellationTokenSource();
         var patrolCt = _patrolCts.Token;
@@ -174,6 +192,8 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private Task<HeartbeatAckPayload?> OnHeartbeatReceivedAsync(HeartbeatMessageEvent evt)
     {
         if (_endingSession) return Task.FromResult<HeartbeatAckPayload?>(null);
+        if (_pendingStaleRecovery)
+            return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, false, false) with { State = "faulted" });
         string sid = evt.Packet.SessionId;
         if (!evt.Packet.WantStream)
             return Task.FromResult<HeartbeatAckPayload?>(BuildAck(evt.Packet.Seq, vddActive: IsVddActive, streamReady: IsStreamReady));
@@ -229,6 +249,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         await _transitionLock.WaitAsync();
         try
         {
+            if (_pendingStaleRecovery || _endingSession) return;
             string? suppressed = Volatile.Read(ref _suppressedSessionId);
             if (!string.IsNullOrEmpty(suppressed) && string.Equals(suppressed, triggerSessionId, StringComparison.Ordinal))
                 return;
@@ -266,7 +287,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             _activeMarker = marker;
             TryPersistMarkerBestEffort(marker);
 
-            _activeTargetPath = enableRes.TargetEntry.MonitorDevicePath;
+            Volatile.Write(ref _activeTargetPath, enableRes.TargetEntry.MonitorDevicePath);
             _activeWidth = (int)enableRes.TargetEntry.Width;
             _activeHeight = (int)enableRes.TargetEntry.Height;
             _activeFps = enableRes.TargetEntry.RefreshHz > 0 ? (int)Math.Round(enableRes.TargetEntry.RefreshHz) : (int)enableOpts.RefreshHz;
@@ -521,6 +542,21 @@ public sealed class SideSpanHostCoordinator : IDisposable
         await _transitionLock.WaitAsync(ct);
         try
         {
+            if (_pendingStaleRecovery)
+            {
+                if (reason == "manual_restore")
+                {
+                    var result = _displayManager.RecoverStaleMarkerIfAny();
+                    if (result is { Success: true } && _displayManager.TryReadRecoveryMarker() == null)
+                    {
+                        _activeMarker = null;
+                        SetState(HostState.WaitingForMac, "stale_recovered");
+                        _pendingStaleRecovery = false;
+                        return result.ToRestoreResult();
+                    }
+                }
+                return new DisplayRestoreResult(DisplayRestoreStatus.Failed, "上次异常退出残留的显示恢复未完成，请先点击「恢复主屏」重试后再连接", 0, false);
+            }
             return await TeardownUnlockedAsync(reason, broadcastVddLost, allowOrphanCleanup, ct);
         }
         finally
@@ -590,7 +626,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             restoreResult = new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "无会话显示标记，已停止串流。", 0, false);
         }
 
-        _activeTargetPath = null;
+        Volatile.Write(ref _activeTargetPath, null);
         _activeWidth = null;
         _activeHeight = null;
         _activeFps = null;

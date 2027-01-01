@@ -24,7 +24,10 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
     private var sleepObserver: NSObjectProtocol?
     private var selfTestMode = false
     private var previewCaptureDir: String?
-    private var suppressedAutoConnectUuids = Set<String>()
+    private var autoPolicy = AutoConnectPolicy()
+    private var absenceCheck: DispatchWorkItem?
+    private var wakeCheck: DispatchWorkItem?
+    private var wakeGeneration = 0
     private var currentUuid = ""
     private var pairingTask: Task<Void, Never>?
     private var pairingGeneration: UInt64 = 0
@@ -41,14 +44,26 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
 
     private func userDisconnect() {
         cancelPairing()
-        if !currentUuid.isEmpty { suppressedAutoConnectUuids.insert(currentUuid) }
+        if !currentUuid.isEmpty { autoPolicy.suppress(currentUuid) }
         coordinator.disconnect()
     }
 
+    private func refreshAutoConnect() {
+        absenceCheck?.cancel()
+        guard !autoPolicy.isSystemSleepingOrWaking else { return }
+        if let delay = autoPolicy.updateHosts(Set(discoveredHosts.map(\.uuid)), now: ProcessInfo.processInfo.systemUptime) {
+            let check = DispatchWorkItem { [weak self] in self?.refreshAutoConnect() }
+            absenceCheck = check
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: check)
+        }
+        evaluateAutoConnect()
+    }
+
     private func evaluateAutoConnect() {
+        guard !autoPolicy.isSystemSleepingOrWaking else { return }
         guard prefs.preferences.autoConnect, !pairingActive, coordinator.state == .idle,
               let host = discoveredHosts.first(where: {
-                  $0.isWiredEthernet && !$0.uuid.isEmpty && !suppressedAutoConnectUuids.contains($0.uuid) &&
+                  $0.isWiredEthernet && !$0.uuid.isEmpty && autoPolicy.allows($0.uuid) &&
                   pairing.pairedServerCert(forHostUuid: $0.uuid) != nil
               }) else { return }
         connectOrPair(host: host)
@@ -109,7 +124,13 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             guard let self = self else { return }
             self.wasActiveBeforeSleep = [.streaming, .waitingForHostDisplay, .reconnecting].contains(self.coordinator.state)
+            self.wakeGeneration += 1
+            self.wakeCheck?.cancel()
+            self.absenceCheck?.cancel()
+            self.autoPolicy.willSleep(active: self.wasActiveBeforeSleep)
+            self.logger.info("AutoConnect", "Sleep active=\(self.wasActiveBeforeSleep)")
             self.cancelPairing()
+            guard self.wasActiveBeforeSleep else { return }
             self.coordinator.handleSystemWillSleep()
             self.displayWindow.hideDisplay()
         }
@@ -117,9 +138,21 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                guard let self = self, self.coordinator.state == .sleeping else { return }
-                self.coordinator.resumeAfterWake(restore: self.wasActiveBeforeSleep && self.prefs.preferences.autoConnect)
+            guard let self = self else { return }
+            let generation = self.wakeGeneration
+            self.wakeCheck?.cancel()
+            let check = DispatchWorkItem { [weak self] in
+                guard let self = self, self.wakeGeneration == generation else { return }
+                self.autoPolicy.finishWake()
+                self.logger.info("AutoConnect", "Wake stable state=\(self.coordinator.state) suppressed=\(self.autoPolicy.suppressedAutoConnectUuids.count)")
+                self.refreshAutoConnect()
+            }
+            self.wakeCheck = check
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: check)
+            guard self.wasActiveBeforeSleep else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self = self, self.wakeGeneration == generation, self.coordinator.state == .sleeping else { return }
+                self.coordinator.resumeAfterWake(restore: self.autoPolicy.shouldResume(autoConnect: self.prefs.preferences.autoConnect))
             }
         }
         _ = try? pairing.loadIdentity()
@@ -328,7 +361,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if reason == "vdd_lost:manual_restore" || reason == "vdd_lost:host_stopping" {
-                    self.suppressedAutoConnectUuids.insert(self.currentUuid)
+                    self.autoPolicy.suppress(self.currentUuid)
                 }
                 let neg = self.coordinator.lastNegotiatedConfig
                 let modeLabel = neg.map { "\($0.width)×\($0.height) @ \($0.fps)Hz" } ?? ""
@@ -360,8 +393,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
                 if self.coordinator.state == .idle, let first = hosts.first {
                     self.updateUIState(.idle, detail: "有线 \(first.interfaceName) · 已发现 \(first.serviceName)")
                 }
-                self.suppressedAutoConnectUuids.formIntersection(hosts.map(\.uuid))
-                self.evaluateAutoConnect()
+                self.refreshAutoConnect()
             }
         }
     }
@@ -394,7 +426,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         prefs.update { $0.autoConnect = enabled }
         coordinator.autoReconnectEnabled = enabled
         if enabled {
-            suppressedAutoConnectUuids.removeAll()
+            autoPolicy.resetSuppression()
             evaluateAutoConnect()
         }
         statusWindow.updatePreferences(prefs: prefs.preferences)

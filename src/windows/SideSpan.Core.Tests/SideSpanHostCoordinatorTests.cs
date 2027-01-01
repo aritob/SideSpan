@@ -91,6 +91,7 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         {
             if (StoredMarker == null) return null;
             StaleRecoverCalls++;
+            if (!RestoreSucceeds) return RestoreFromMarker(StoredMarker);
             StoredMarker = null;
             return new SemanticRestoreResult(true, 0, 0, 40, false, 165.04, [], "stale_recovered", DisplayRestoreStatus.Restored, true);
         }
@@ -232,6 +233,64 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeoutMs && !predicate())
             await Task.Delay(15);
+    }
+
+    [Fact]
+    public void DeadOwnerMarkerBlocksActivationBeforeTopologyChanges()
+    {
+        var path = Path.Combine(_tempDir, "recovery-marker.json");
+        var store = new RecoveryMarkerStore(path);
+        var marker = DisplayManager.BuildMarkerFromSnapshot([], FakeDisplayManager.MakeTarget(), true, false, null)
+            with { OwnerPid = 0 };
+        store.WriteAtomic(marker);
+        var before = File.ReadAllBytes(path);
+        var manager = new DisplayManager(store);
+        Assert.False(manager.EnsureVirtualDisplayActive(new DisplayEnableOptions()).Success);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public async Task FailedRecoveryPreservesMarkerAcrossRestartUntilManualRetry()
+    {
+        var display = new FakeDisplayManager { RestoreSucceeds = false };
+        display.StoredMarker = display.CreateMarkerForTarget(FakeDisplayManager.MakeTarget(), false, null);
+        var original = System.Text.Json.JsonSerializer.Serialize(display.StoredMarker);
+        for (int pass = 0; pass < 2; pass++)
+        {
+            var hb = new FakeHeartbeat();
+            using var coordinator = new SideSpanHostCoordinator(display, new FakeStreamHost(display.OrderLog, NewLogPath()), hb, new CoordinatorOptions("HOST"));
+            await coordinator.StartAsync();
+            for (int seq = 1; seq < 4; seq++)
+            {
+                var ack = await hb.SendHbAsync(seq, true);
+                Assert.Equal("faulted", ack!.State);
+                Assert.False(ack.StreamReady || ack.VddActive);
+            }
+            Assert.Equal(HostState.Faulted, coordinator.State);
+            Assert.False((await coordinator.RestorePrimaryAsync()).IsOk);
+            Assert.Equal(0, display.EnableCalls);
+            Assert.Equal(original, System.Text.Json.JsonSerializer.Serialize(display.StoredMarker));
+            if (pass == 0) continue;
+            display.RestoreSucceeds = true;
+            Assert.True((await coordinator.RestorePrimaryAsync()).IsOk);
+            Assert.Null(display.StoredMarker);
+            Assert.Equal(HostState.WaitingForMac, coordinator.State);
+            await hb.SendHbAsync(1, true, "fresh");
+            await WaitUntilAsync(() => coordinator.IsStreamReady);
+            Assert.Equal(VddPath, coordinator.ActiveTargetMonitorPath);
+        }
+    }
+
+    [Fact]
+    public void UiUsesOnlyLiveTargetAndFallsBackToCacheWhenIdle()
+    {
+        var a = FakeDisplayManager.MakeTarget("A") with { Width = 1920, Height = 1080, FriendlyName = "First" };
+        var b = FakeDisplayManager.MakeTarget("B") with { RefreshHz = 120, FriendlyName = "Second" };
+        foreach (var screens in new[] { new[] { a, b }, new[] { b, a } })
+            Assert.Equal(b, DisplayManager.SelectDisplayForUi(screens, "B", "A", _ => true));
+        Assert.Null(DisplayManager.SelectDisplayForUi([a], "B", null, _ => true));
+        Assert.Null(DisplayManager.SelectDisplayForUi([a, b with { IsActive = false }], "B", null, _ => true));
+        Assert.Equal(a, DisplayManager.SelectDisplayForUi([b, a], null, "A", _ => true));
     }
 
     [Fact]
@@ -547,6 +606,58 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         await WaitUntilAsync(() => coord.State == HostState.Streaming);
         Assert.True(disp.IsActive);
         Assert.Equal(HostState.Streaming, coord.State);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TargetSelectionAndRecoveryAgreeAcrossEnumerationOrder(bool reverse)
+    {
+        var primary = FakeDisplayManager.MakeTarget("primary") with { IsPrimary = true };
+        var a = FakeDisplayManager.MakeTarget("A") with { IsActive = false, PathIndex = 0 };
+        var b = a with { MonitorDevicePath = "B", SourceId = 1, PathIndex = 1 };
+        var paths = new Windows.Win32.Devices.Display.DISPLAYCONFIG_PATH_INFO[2];
+        paths[0].sourceInfo.adapterId.LowPart = 1;
+        paths[1].sourceInfo.adapterId.LowPart = 1;
+        paths[1].sourceInfo.id = 1;
+        var snapshot = new DisplaySnapshot(reverse ? [b, a] : [a, b], paths, []);
+        var selected = DisplayTopology.SelectTargetCandidate([paths[0]], snapshot, _ => true)!;
+        Assert.Equal("B", selected.MonitorDevicePath);
+        var marker = DisplayManager.BuildMarkerFromSnapshot([primary], selected, true, true, null);
+        var (built, _, target) = DisplayTopology.BuildExtendTopologyWithTargetMode([paths[0]], [], snapshot,
+            e => e.MonitorDevicePath == marker.TargetMonitorDevicePath, "right", 2560, 1600, 60);
+        Assert.Equal("B", target.MonitorDevicePath);
+        Assert.Equal(1u, built[1].sourceInfo.id);
+        var extra = primary with { MonitorDevicePath = "physical", IsPrimary = false };
+        var live = new[] { primary, a with { IsActive = true }, b with { IsActive = true }, extra };
+        Assert.Equal([0, 1, 3], DisplayManager.SelectKeepIndicesForRestore(live, marker).KeepIndices);
+    }
+
+    [Fact]
+    public void RestoresPathPropertiesAndReadsOldMarker()
+    {
+        var screen = FakeDisplayManager.MakeTarget() with { Rotation = 2, Scaling = 3 };
+        var original = DisplayModeSnapshot.From(screen);
+        var marker = DisplayManager.BuildMarkerFromSnapshot([], screen, false, false, null) with
+            { ModifiedPreExistingTarget = true, PreExistingTargetMode = original };
+        var json = System.Text.Json.JsonSerializer.Serialize(marker);
+        var restored = System.Text.Json.JsonSerializer.Deserialize<RecoveryMarker>(json)!.PreExistingTargetMode!;
+        Assert.True(restored.Matches(screen));
+        Assert.False(restored.Matches(screen with { Rotation = 1 }));
+        Assert.False(restored.Matches(screen with { Scaling = 1 }));
+        var old = System.Text.Json.JsonSerializer.Deserialize<RecoveryMarker>(
+            json.Replace(",\"Rotation\":2,\"Scaling\":3", ""))!.PreExistingTargetMode!;
+        Assert.Null(old.Rotation);
+        Assert.Null(old.Scaling);
+        Assert.True(old.Matches(screen with { Rotation = 1, Scaling = 1 }));
+        foreach (var mode in new[] { restored, old })
+        {
+            var snapshot = new DisplaySnapshot([screen], [default], []);
+            var (paths, _, _) = DisplayTopology.BuildExtendTopologyWithTargetMode([], [], snapshot,
+                _ => true, "right", mode.Width, mode.Height, 60, mode);
+            Assert.Equal(mode.Rotation ?? 1, (uint)paths[0].targetInfo.rotation);
+            Assert.Equal(mode.Scaling ?? 1, (uint)paths[0].targetInfo.scaling);
+        }
     }
 
     [Fact]

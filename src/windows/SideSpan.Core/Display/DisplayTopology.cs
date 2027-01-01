@@ -198,6 +198,20 @@ public static unsafe class DisplayTopology
         return (validateCode, applyCode);
     }
 
+    internal static DisplayEntry? SelectTargetCandidate(DISPLAYCONFIG_PATH_INFO[] basePaths,
+        DisplaySnapshot allSnapshot, Func<DisplayEntry, bool> matchTarget)
+    {
+        var usedAdapterSources = new HashSet<(long, int, uint)>(
+            basePaths.Select(p => ((long)p.sourceInfo.adapterId.LowPart, p.sourceInfo.adapterId.HighPart, p.sourceInfo.id)));
+
+        return allSnapshot.Displays
+            .Where(matchTarget)
+            .OrderByDescending(c => c.IsActive)
+            .ThenByDescending(c => c.TargetAvailable)
+            .ThenBy(c => usedAdapterSources.Contains((c.AdapterLuidLow, c.AdapterLuidHigh, c.SourceId)) ? 1 : 0)
+            .FirstOrDefault();
+    }
+
     internal static (DISPLAYCONFIG_PATH_INFO[] Paths, DISPLAYCONFIG_MODE_INFO[] Modes, DisplayEntry TargetEntry)
         BuildExtendTopologyWithTargetMode(
             DISPLAYCONFIG_PATH_INFO[] basePaths,
@@ -209,15 +223,7 @@ public static unsafe class DisplayTopology
             uint height,
             uint hz, DisplayModeSnapshot? original = null)
     {
-        var usedAdapterSources = new HashSet<(long, int, uint)>(
-            basePaths.Select(p => ((long)p.sourceInfo.adapterId.LowPart, p.sourceInfo.adapterId.HighPart, p.sourceInfo.id)));
-
-        var target = allSnapshot.Displays
-            .Where(matchTarget)
-            .OrderByDescending(c => c.IsActive)
-            .ThenByDescending(c => c.TargetAvailable)
-            .ThenBy(c => usedAdapterSources.Contains((c.AdapterLuidLow, c.AdapterLuidHigh, c.SourceId)) ? 1 : 0)
-            .FirstOrDefault()
+        var target = SelectTargetCandidate(basePaths, allSnapshot, matchTarget)
             ?? throw new InvalidOperationException("No display path matched the target virtual display criteria.");
 
         int minX = 0, maxX = 0, primaryY = 0;
@@ -241,8 +247,8 @@ public static unsafe class DisplayTopology
         var newModes = new List<DISPLAYCONFIG_MODE_INFO>(baseModes);
         var path = allSnapshot.Paths[target.PathIndex];
         path.flags = PathActiveFlag;
-        path.targetInfo.scaling = DISPLAYCONFIG_SCALING.DISPLAYCONFIG_SCALING_IDENTITY;
-        path.targetInfo.rotation = DISPLAYCONFIG_ROTATION.DISPLAYCONFIG_ROTATION_IDENTITY;
+        path.targetInfo.scaling = (DISPLAYCONFIG_SCALING)(original?.Scaling ?? (uint)DISPLAYCONFIG_SCALING.DISPLAYCONFIG_SCALING_IDENTITY);
+        path.targetInfo.rotation = (DISPLAYCONFIG_ROTATION)(original?.Rotation ?? (uint)DISPLAYCONFIG_ROTATION.DISPLAYCONFIG_ROTATION_IDENTITY);
         var rate = original == null ? new DISPLAYCONFIG_RATIONAL { Numerator = hz, Denominator = 1 }
             : new DISPLAYCONFIG_RATIONAL { Numerator = (uint)Math.Round(original.RefreshHz * 1000), Denominator = 1000 };
         path.targetInfo.refreshRate = rate;

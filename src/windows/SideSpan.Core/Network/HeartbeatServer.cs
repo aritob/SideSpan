@@ -81,14 +81,19 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
         lock (_peerLock)
         {
             string id = packet.SessionId;
-            if (_closedSessions.TryGetValue(id, out long closed))
+            if (packet.Type is "hb" or "bye" or "sleep" && string.IsNullOrWhiteSpace(id))
+                return false;
+            foreach (var expired in _closedSessions.Where(p => Stopwatch.GetElapsedTime(p.Value) >= TimeSpan.FromMinutes(5)).Select(p => p.Key).ToArray())
+                _closedSessions.Remove(expired);
+            if (_closedSessions.ContainsKey(id))
             {
-                if (Stopwatch.GetElapsedTime(closed) < TimeSpan.FromMinutes(5))
-                {
-                    _logger?.Debug("Heartbeat", "Ignored packet from closed session.");
-                    return false;
-                }
-                _closedSessions.Remove(id);
+                _logger?.Debug("Heartbeat", "Ignored packet from closed session.");
+                return false;
+            }
+            if (packet.Type is "bye" or "sleep")
+            {
+                RecordClosedSessionLocked(id);
+                return _hasActiveSession && id == _activeSessionId;
             }
             if (packet.Type != "hb") return true;
             if (_hasActiveSession && id == _activeSessionId && packet.Seq < _activeHighestSeq)
@@ -397,10 +402,17 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
     {
         lock (_peerLock)
         {
-            if (id.Length > 0 && (!_hasActiveSession || id != _activeSessionId)) return false;
+            if (string.IsNullOrWhiteSpace(id) || !_hasActiveSession || id != _activeSessionId) return false;
             MarkSessionClosed();
             return true;
         }
+    }
+
+    private void RecordClosedSessionLocked(string id)
+    {
+        if (!_closedSessions.ContainsKey(id) && _closedSessions.Count >= 128)
+            _closedSessions.Remove(_closedSessions.MinBy(pair => pair.Value).Key);
+        _closedSessions[id] = Stopwatch.GetTimestamp();
     }
 
     public void MarkSessionClosed()
@@ -409,9 +421,7 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
         {
             if (_hasActiveSession && _activeSessionId.Length != 0)
             {
-                if (_closedSessions.Count >= 128)
-                    _closedSessions.Remove(_closedSessions.MinBy(pair => pair.Value).Key);
-                _closedSessions[_activeSessionId] = Stopwatch.GetTimestamp();
+                RecordClosedSessionLocked(_activeSessionId);
             }
             _hasActiveSession = false;
             _activePeerV4 = _activePeerV6 = null;
@@ -431,7 +441,7 @@ public sealed class HeartbeatServer : IHeartbeatChannel, IDisposable
 
             string type = typeProp.GetString()!.ToLowerInvariant();
             long seq = root.TryGetProperty("seq", out var seqProp) && seqProp.TryGetInt64(out long s) ? s : 0;
-            string sid = root.TryGetProperty("sessionId", out var sidProp) && sidProp.ValueKind == JsonValueKind.String ? sidProp.GetString() ?? "" : "";
+            string sid = root.TryGetProperty("sessionId", out var sidProp) && sidProp.ValueKind == JsonValueKind.String ? (sidProp.GetString() ?? "").Trim() : "";
             bool want = root.TryGetProperty("wantStream", out var wProp) && wProp.ValueKind == JsonValueKind.True;
             int? width = root.TryGetProperty("width", out var wp) && wp.TryGetInt32(out int wVal) && wVal >= 640 && wVal <= 7680 ? wVal : null;
             int? height = root.TryGetProperty("height", out var hp) && hp.TryGetInt32(out int hVal) && hVal >= 480 && hVal <= 4320 ? hVal : null;

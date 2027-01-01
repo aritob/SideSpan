@@ -47,6 +47,8 @@ public sealed class HostUiState
     private string _vddFriendly = "VDD by MTT";
     private bool _vddDetected;
     private bool _vddActive;
+    private bool _targetUnavailable;
+    private readonly Func<string?>? _getActiveTargetMonitorPath;
     private string _activeModeTag = "2560×1600 @ 60Hz";
     private string _sunshineEncoder = "auto";
 
@@ -59,8 +61,10 @@ public sealed class HostUiState
         bool isIsolated,
         Func<Task<DisplayRestoreResult>> onRestorePrimary,
         Action<string> onThemeChanged,
-        Func<Task>? onEnsurePairingReady = null)
+        Func<Task>? onEnsurePairingReady = null,
+        Func<string?>? getActiveTargetMonitorPath = null)
     {
+        _getActiveTargetMonitorPath = getActiveTargetMonitorPath;
         _paths = paths;
         _settingsStore = settingsStore;
         _credStore = credStore;
@@ -161,14 +165,17 @@ public sealed class HostUiState
         try
         {
             var all = DisplayTopology.Enumerate(activeOnly: false);
-            var vdd = all.OrderByDescending(e => e.IsActive).FirstOrDefault(DisplayManager.BuildMatcher(null, null));
+            string? target = _getActiveTargetMonitorPath?.Invoke();
+            var vdd = DisplayManager.SelectDisplayForUi(all, target, _settingsStore.LoadOrCreate().CachedVddMonitorPath,
+                DisplayManager.BuildMatcher(null, null));
+            _targetUnavailable = !string.IsNullOrWhiteSpace(target) && vdd == null;
             _vddDetected = vdd != null;
             _vddActive = vdd?.IsActive ?? false;
-            _vddFriendly = vdd?.FriendlyName ?? "Virtual Display Driver (MttVDD)";
+            _vddFriendly = _targetUnavailable ? "目标屏已断开" : vdd?.FriendlyName ?? "Virtual Display Driver (MttVDD)";
             if (vdd != null && vdd.IsActive && vdd.Width > 0 && vdd.Height > 0)
                 _activeModeTag = $"{vdd.Width}×{vdd.Height} @ {Math.Round(vdd.RefreshHz):0}Hz";
             else
-                _activeModeTag = "2560×1600 @ 60Hz";
+                _activeModeTag = _targetUnavailable ? "不可用" : "2560×1600 @ 60Hz";
         }
         catch (Exception ex) { _logger.Warn("UI", ex.Message); }
     }
@@ -252,14 +259,16 @@ public sealed class HostUiState
             HostState.Streaming => ("运行中", _activeModeTag, $"{_adapterName}已连接 · 扩展模式", true, false),
             HostState.ActivatingDisplay => ("正在准备副屏", "", "正在唤醒虚拟屏并绑定串流实例", false, true),
             HostState.Recovering => ("正在恢复主屏", "", "正在停止串流并拉回离屏窗口", false, true),
+            HostState.Faulted when _stateReason == "stale_recovery_failed" =>
+                ("异常需处理", "", "上次异常退出残留的显示恢复未完成，请先点击「恢复主屏」重试后再连接", false, true),
             HostState.Faulted => ("异常需处理", "", "请点击「恢复主屏」或前往维护与诊断导出日志", false, true),
             HostState.WaitingForMac => ("等待 Mac 连接", "", $"{_adapterName}{(_adapterUp ? "已连接" : "未插线")} · 自动发现就绪", true, false),
             _ => ("服务待机", "", "等待启动", false, false)
         };
 
-        string engHead = _vddDetected ? (_vddActive ? "就绪（运行中）" : "就绪（待机）") : "未检测到 VDD";
-        string engTag = _vddDetected ? $"VDD {_activeModeTag}" : "需要安装 MttVDD";
-        string engSub = $"端口 48989 · 隔离运行（{_sunshineEncoder}）";
+        string engHead = _targetUnavailable ? "目标屏不可用" : _vddDetected ? (_vddActive ? "就绪（运行中）" : "就绪（待机）") : "未检测到 VDD";
+        string engTag = _targetUnavailable ? "已断开" : _vddDetected ? $"VDD {_activeModeTag}" : "需要安装 MttVDD";
+        string engSub = $"{_vddFriendly} · 端口 48989 · 隔离运行（{_sunshineEncoder}）";
 
         string details = string.Join(Environment.NewLine, [
             $"SideSpan Windows {AppVersionText}",

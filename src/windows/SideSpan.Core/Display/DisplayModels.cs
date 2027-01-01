@@ -80,9 +80,16 @@ public sealed record RecoveryMarker(
     DisplayModeSnapshot? PreExistingTargetMode = null,
     bool ModifiedPreExistingTarget = false);
 
-public sealed record DisplayModeSnapshot(uint Width, uint Height, double RefreshHz, int PositionX, int PositionY)
+public sealed record DisplayModeSnapshot(uint Width, uint Height, double RefreshHz, int PositionX, int PositionY,
+    uint? Rotation = null, uint? Scaling = null)
 {
-    public static DisplayModeSnapshot From(DisplayEntry e) => new(e.Width, e.Height, e.RefreshHz, e.PositionX, e.PositionY);
+    public static DisplayModeSnapshot From(DisplayEntry e) =>
+        new(e.Width, e.Height, e.RefreshHz, e.PositionX, e.PositionY, e.Rotation, e.Scaling);
+
+    public bool Matches(DisplayEntry actual) =>
+        Width == actual.Width && Height == actual.Height && Math.Abs(RefreshHz - actual.RefreshHz) <= 0.5 &&
+        PositionX == actual.PositionX && PositionY == actual.PositionY &&
+        (Rotation == null || Rotation == actual.Rotation) && (Scaling == null || Scaling == actual.Scaling);
 }
 
 public sealed record DisplayEnableOptions(
