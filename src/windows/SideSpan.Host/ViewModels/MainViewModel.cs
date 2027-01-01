@@ -259,8 +259,12 @@ public sealed class HostUiState
             HostState.Streaming => ("运行中", _activeModeTag, $"{_adapterName}已连接 · 扩展模式", true, false),
             HostState.ActivatingDisplay => ("正在准备副屏", "", "正在唤醒虚拟屏并绑定串流实例", false, true),
             HostState.Recovering => ("正在恢复主屏", "", "正在停止串流并拉回离屏窗口", false, true),
+            HostState.Faulted when _stateReason == "marker_damaged" =>
+                ("记录损坏", "", new MarkerRead(MarkerState.Damaged).Message, false, true),
+            HostState.Faulted when _stateReason == "marker_unreadable" =>
+                ("暂时无法读取", "", new MarkerRead(MarkerState.Unreadable).Message, false, true),
             HostState.Faulted when _stateReason == "stale_recovery_failed" =>
-                ("异常需处理", "", "上次异常退出残留的显示恢复未完成，请先点击「恢复主屏」重试后再连接", false, true),
+                ("异常需处理", "", "显示恢复未完成，请先点击「恢复主屏」重试后再连接", false, true),
             HostState.Faulted => ("异常需处理", "", "请点击「恢复主屏」或前往维护与诊断导出日志", false, true),
             HostState.WaitingForMac => ("等待 Mac 连接", "", $"{_adapterName}{(_adapterUp ? "已连接" : "未插线")} · 自动发现就绪", true, false),
             _ => ("服务待机", "", "等待启动", false, false)

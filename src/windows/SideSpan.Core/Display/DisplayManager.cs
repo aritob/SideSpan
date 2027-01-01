@@ -19,6 +19,11 @@ public sealed class DisplayManager : IDisplayManager
     private readonly DiagnosticLogger? _logger;
     private readonly object _lock = new();
 
+    internal Func<QUERY_DISPLAY_CONFIG_FLAGS, DisplaySnapshot> Query { get; init; } = DisplayTopology.QuerySnapshot;
+    internal Func<DISPLAYCONFIG_PATH_INFO[], DISPLAYCONFIG_MODE_INFO[], SET_DISPLAY_CONFIG_FLAGS, (int, int)> Apply { get; init; }
+        = (paths, modes, flags) => DisplayTopology.ValidateAndApply(paths, modes, flags, apply: true);
+    internal Func<IReadOnlyList<RescuedWindow>> Rescue { get; init; } = () => WindowRescuer.RescueOffscreenWindows();
+
     public DisplayManager(AppPaths paths, DiagnosticLogger? logger = null)
         : this(new RecoveryMarkerStore(paths.RecoveryMarkerPath), logger) { }
 
@@ -126,12 +131,12 @@ public sealed class DisplayManager : IDisplayManager
         lock (_lock)
         {
             var prior = _markerStore.TryRead();
-            if (prior != null && prior.OwnerPid != Environment.ProcessId && !RecoveryMarkerStore.IsOwnerAlive(prior))
-                return new DisplayEnableResult(false, false, -1, -1, null, "上次显示恢复尚未完成，请先恢复主屏。");
+            if (prior.State != MarkerState.Missing)
+                return Blocked(prior);
 
             var matcher = BuildMatcher(options.TargetMonitorDevicePath, options.MatchSubstring);
-            var activeSnapshot = DisplayTopology.QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
-            var allSnapshot = DisplayTopology.QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
+            var activeSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+            var allSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
 
             var existingActive = DisplayTopology.SelectTargetCandidate(activeSnapshot.Paths, activeSnapshot, matcher);
             bool ownedBySession = existingActive == null;
@@ -165,6 +170,7 @@ public sealed class DisplayManager : IDisplayManager
             {
                 var preMarkerIdemp = BuildMarkerFromSnapshot(activeSnapshot.Displays, existingActive, ownedVddActivation: false, sunshineManaged: true, sunshinePid: null)
                     with { PreExistingTargetMode = DisplayModeSnapshot.From(existingActive) };
+                if (!TryCreateSnapshot(preMarkerIdemp)) return Blocked(_markerStore.TryRead());
                 _logger?.Debug("Display", $"Virtual display already active at matching mode (idempotent no-op): {existingActive.MonitorDevicePath} {existingActive.Width}x{existingActive.Height}@{existingActive.RefreshHz}Hz");
                 return new DisplayEnableResult(
                     Success: true,
@@ -187,84 +193,91 @@ public sealed class DisplayManager : IDisplayManager
             if (existingActive != null)
                 preMarker = preMarker with { PreExistingTargetMode = DisplayModeSnapshot.From(existingActive), ModifiedPreExistingTarget = true };
 
-            // Best-effort persist pre-activation marker BEFORE mutating display topology; keep in-memory even if disk write fails.
-            TryPersistMarkerBestEffort(preMarker);
-
-            var candidates = BuildFallbackModeCandidates(options.Width, options.Height, options.RefreshHz);
-            // NEVER pass SDC_SAVE_TO_DATABASE when enabling the temporary virtual display.
-            var baseFlags = SET_DISPLAY_CONFIG_FLAGS.SDC_USE_SUPPLIED_DISPLAY_CONFIG | SET_DISPLAY_CONFIG_FLAGS.SDC_ALLOW_CHANGES;
-
-            int lastVal = -1, lastApp = -1;
-            DisplayEntry? lastTarget = plannedTarget;
-            for (int c = 0; c < candidates.Count; c++)
+            if (!TryCreateSnapshot(preMarker)) return Blocked(_markerStore.TryRead());
+            try
             {
-                var (candW, candH, candHz) = candidates[c];
-                var (newPaths, newModes, target) = DisplayTopology.BuildExtendTopologyWithTargetMode(
-                    basePaths,
-                    baseModes,
-                    allSnapshot,
-                    ExactTarget,
-                    options.Side,
-                    candW,
-                    candH,
-                    candHz);
+                return ApplyCandidates();
+            }
+            catch (Exception ex)
+            {
+                _logger?.Error("Display", $"Activation after snapshot failed ({ex.GetType().Name})");
+                return new(false, false, -1, -1, null, "启屏后核验异常。", ownedBySession, preMarker);
+            }
 
-                var (valCode, appCode) = DisplayTopology.ValidateAndApply(newPaths, newModes, baseFlags, apply: true);
-                lastVal = valCode;
-                lastApp = appCode;
-                lastTarget = target;
+            DisplayEnableResult ApplyCandidates()
+            {
+                var candidates = BuildFallbackModeCandidates(options.Width, options.Height, options.RefreshHz);
+                // NEVER pass SDC_SAVE_TO_DATABASE when enabling the temporary virtual display.
+                var baseFlags = SET_DISPLAY_CONFIG_FLAGS.SDC_USE_SUPPLIED_DISPLAY_CONFIG | SET_DISPLAY_CONFIG_FLAGS.SDC_ALLOW_CHANGES;
 
-                if (valCode == 0 && appCode == 0)
+                int lastVal = -1, lastApp = -1;
+                DisplayEntry? lastTarget = plannedTarget;
+                for (int c = 0; c < candidates.Count; c++)
                 {
-                    // Re-snapshot and strictly verify target MonitorDevicePath is actually active (NO `?? target` fake success!)
-                    var afterSnapshot = DisplayTopology.QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
-                    var resolved = afterSnapshot.Displays.FirstOrDefault(e =>
-                        e.IsActive &&
-                        ExactTarget(e));
+                    var (candW, candH, candHz) = candidates[c];
+                    var (newPaths, newModes, target) = DisplayTopology.BuildExtendTopologyWithTargetMode(
+                        basePaths,
+                        baseModes,
+                        allSnapshot,
+                        ExactTarget,
+                        options.Side,
+                        candW,
+                        candH,
+                        candHz);
 
-                    if (resolved == null)
+                    var (valCode, appCode) = Apply(newPaths, newModes, baseFlags);
+                    lastVal = valCode;
+                    lastApp = appCode;
+                    lastTarget = target;
+
+                    if (valCode == 0 && appCode == 0)
                     {
-                        _logger?.Error("Display", $"SetDisplayConfig returned 0 but target VDD '{target.MonitorDevicePath}' is NOT active after re-snapshot! Rolling back.");
-                        if (ownedBySession)
-                            _ = RestoreFromMarkerUnlocked(preMarker, rescueWindows: false, forceOrphanStatus: false);
+                        // Re-snapshot and strictly verify target MonitorDevicePath is actually active (NO `?? target` fake success!)
+                        var afterSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+                        var resolved = afterSnapshot.Displays.FirstOrDefault(e =>
+                            e.IsActive &&
+                            ExactTarget(e));
+
+                        if (resolved == null)
+                        {
+                            _logger?.Error("Display", $"SetDisplayConfig returned 0 but target VDD '{target.MonitorDevicePath}' is NOT active after re-snapshot! Rolling back.");
+                            return new DisplayEnableResult(
+                                Success: false,
+                                AlreadyActive: false,
+                                ValidateCode: valCode,
+                                ApplyCode: appCode,
+                                TargetEntry: null,
+                                Message: "Virtual display did not become active after SetDisplayConfig.",
+                                WasOwnedBySession: ownedBySession,
+                                PreActivationMarker: preMarker);
+                        }
+
+                        bool fellBack = candW != options.Width || candH != options.Height || candHz != options.RefreshHz;
+                        if (fellBack)
+                            _logger?.Warn("Display", $"Requested {options.Width}x{options.Height}@{options.RefreshHz}Hz unsupported; safely fell back to {resolved.Width}x{resolved.Height}@{resolved.RefreshHz}Hz.");
+                        else
+                            _logger?.Info("Display", $"Virtual display enabled (owned={ownedBySession}): {resolved.MonitorDevicePath} {resolved.Width}x{resolved.Height}@{resolved.RefreshHz}Hz pos=({resolved.PositionX},{resolved.PositionY}) gdi={resolved.SourceGdiName}");
+
                         return new DisplayEnableResult(
-                            Success: false,
+                            Success: true,
                             AlreadyActive: false,
                             ValidateCode: valCode,
                             ApplyCode: appCode,
-                            TargetEntry: null,
-                            Message: "Virtual display did not become active after SetDisplayConfig.",
+                            TargetEntry: resolved,
+                            Message: fellBack ? $"Fallback to {resolved.Width}x{resolved.Height}@{resolved.RefreshHz:0}Hz." : "Virtual display enabled.",
                             WasOwnedBySession: ownedBySession,
                             PreActivationMarker: preMarker);
                     }
 
-                    bool fellBack = candW != options.Width || candH != options.Height || candHz != options.RefreshHz;
-                    if (fellBack)
-                        _logger?.Warn("Display", $"Requested {options.Width}x{options.Height}@{options.RefreshHz}Hz unsupported; safely fell back to {resolved.Width}x{resolved.Height}@{resolved.RefreshHz}Hz.");
-                    else
-                        _logger?.Info("Display", $"Virtual display enabled (owned={ownedBySession}): {resolved.MonitorDevicePath} {resolved.Width}x{resolved.Height}@{resolved.RefreshHz}Hz pos=({resolved.PositionX},{resolved.PositionY}) gdi={resolved.SourceGdiName}");
-
-                    return new DisplayEnableResult(
-                        Success: true,
-                        AlreadyActive: false,
-                        ValidateCode: valCode,
-                        ApplyCode: appCode,
-                        TargetEntry: resolved,
-                        Message: fellBack ? $"Fallback to {resolved.Width}x{resolved.Height}@{resolved.RefreshHz:0}Hz." : "Virtual display enabled.",
-                        WasOwnedBySession: ownedBySession,
-                        PreActivationMarker: preMarker);
+                    _logger?.Warn("Display", $"Candidate mode {candW}x{candH}@{candHz}Hz failed (validate={valCode}, apply={appCode}); trying fallback if available.");
                 }
 
-                _logger?.Warn("Display", $"Candidate mode {candW}x{candH}@{candHz}Hz failed (validate={valCode}, apply={appCode}); trying fallback if available.");
+                _logger?.Error("Display", $"Enable virtual display failed after {candidates.Count} candidate(s): validate={lastVal}, apply={lastApp}");
+                return new DisplayEnableResult(false, false, lastVal, lastApp, lastTarget,
+                    $"SetDisplayConfig failed (validate={lastVal}, apply={lastApp}).",
+                    WasOwnedBySession: false,
+                    PreActivationMarker: preMarker);
             }
-
-            _logger?.Error("Display", $"Enable virtual display failed after {candidates.Count} candidate(s): validate={lastVal}, apply={lastApp}");
-            if (ownedBySession)
-                _markerStore.DeleteIfExists();
-            return new DisplayEnableResult(false, false, lastVal, lastApp, lastTarget,
-                $"SetDisplayConfig failed (validate={lastVal}, apply={lastApp}).",
-                WasOwnedBySession: false,
-                PreActivationMarker: preMarker);
         }
     }
 
@@ -323,16 +336,29 @@ public sealed class DisplayManager : IDisplayManager
         ArgumentNullException.ThrowIfNull(marker);
         lock (_lock)
         {
-            return RestoreFromMarkerUnlocked(marker, rescueWindows, forceOrphanStatus: false);
+            var target = ResolveTarget(marker);
+            if (target == null) return Failure("无法唯一确认虚拟屏。");
+            return RestoreVerified(marker, target, rescueWindows);
         }
+    }
+
+    private SemanticRestoreResult RestoreVerified(RecoveryMarker marker, RecoveryMarker target, bool rescueWindows)
+    {
+        if (!_markerStore.TryRead().Matches(marker)) return Failure("显示恢复记录已变化。");
+        var result = RestoreFromMarkerUnlocked(target, rescueWindows);
+        if (!result.Success) return result;
+        _markerStore.Delete(marker);
+        return result with { ProtectedTarget = target.OwnedVddActivation ? null : target.TargetMonitorDevicePath };
     }
 
     public DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true)
     {
         lock (_lock)
         {
+            var record = _markerStore.TryRead();
+            if (record.State != MarkerState.Missing) return Failure(record.Message).ToRestoreResult();
             var sw = Stopwatch.StartNew();
-            var liveSnapshot = DisplayTopology.QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+            var liveSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
             var matcher = BuildMatcher(null, matchSubstring);
 
             var activeVirtuals = liveSnapshot.Displays.Where(e => e.IsActive && matcher(e)).ToList();
@@ -381,7 +407,7 @@ public sealed class DisplayManager : IDisplayManager
                 rescued.AddRange(WindowRescuer.RescueOffscreenWindows());
             }
 
-            var afterSnapshot = DisplayTopology.QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+            var afterSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
             bool anyVirtualStillActive = afterSnapshot.Displays.Any(e => e.IsActive && string.Equals(e.MonitorDevicePath, selected.MonitorDevicePath, StringComparison.OrdinalIgnoreCase));
             bool ok = valCode == 0 && appCode == 0 && !anyVirtualStillActive;
             int distinctRescued = rescued.Select(r => r.Handle).Distinct().Count();
@@ -427,10 +453,16 @@ public sealed class DisplayManager : IDisplayManager
         return matches.Length == 1 ? matches[0] : null;
     }
 
-    private SemanticRestoreResult RestoreFromMarkerUnlocked(RecoveryMarker marker, bool rescueWindows, bool forceOrphanStatus)
+    private SemanticRestoreResult RestoreFromMarkerUnlocked(RecoveryMarker marker, bool rescueWindows)
     {
         var sw = Stopwatch.StartNew();
-        var liveSnapshot = DisplayTopology.QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+        var liveSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+        var matching = liveSnapshot.Displays.Where(e => MatchesMarkerTarget(e, marker)).ToArray();
+        if (liveSnapshot.Displays.Count == 0 || liveSnapshot.Displays.Any(e =>
+            string.IsNullOrWhiteSpace(e.MonitorDevicePath) && IsLikelyVirtualDisplay(e)))
+            return Failure("无法确认活动显示路径。");
+        if (matching.Length > 1 || matching.Any(e => !IsLikelyVirtualDisplay(e)))
+            return Failure("无法确认目标虚拟屏归属。");
         var (keepIndices, foundTargetActive, skippedNotOwned) = SelectKeepIndicesForRestore(liveSnapshot.Displays, marker);
 
         if (skippedNotOwned && marker.ModifiedPreExistingTarget && marker.PreExistingTargetMode is { } original)
@@ -438,6 +470,9 @@ public sealed class DisplayManager : IDisplayManager
             bool Target(DisplayEntry e) => string.Equals(e.MonitorDevicePath, marker.TargetMonitorDevicePath, StringComparison.OrdinalIgnoreCase);
             var current = liveSnapshot.Displays.FirstOrDefault(Target);
             int validate = -1, apply = -1;
+            if (current != null && original.Matches(current))
+                return new(true, 0, 0, sw.ElapsedMilliseconds, true,
+                    liveSnapshot.Displays.FirstOrDefault(e => e.IsPrimary)?.RefreshHz ?? 0, [], "原有虚拟屏模式未变化。");
             if (current != null && liveSnapshot.Displays.Any(e => !Target(e)))
             {
                 var indices = Enumerable.Range(0, liveSnapshot.Displays.Count).Where(i => !Target(liveSnapshot.Displays[i]));
@@ -446,10 +481,9 @@ public sealed class DisplayManager : IDisplayManager
                     liveSnapshot, Target, "right", original.Width, original.Height, (uint)Math.Round(original.RefreshHz), original);
                 (validate, apply, _) = ApplyWithOptionalPersist(next, parameters, persistToDatabase: false);
             }
-            var after = DisplayTopology.Enumerate(activeOnly: true);
+            var after = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS).Displays;
             var restored = after.FirstOrDefault(Target);
             bool success = validate == 0 && apply == 0 && restored != null && original.Matches(restored);
-            if (success) _markerStore.DeleteIfExists();
             return new SemanticRestoreResult(success, validate, apply, sw.ElapsedMilliseconds, restored != null,
                 after.FirstOrDefault(e => e.IsPrimary)?.RefreshHz ?? 0, success && rescueWindows ? WindowRescuer.RescueOffscreenWindows() : [],
                 success ? "已还原原有虚拟屏的模式和位置。" : "无法确认原有虚拟屏模式，已保留恢复记录。",
@@ -477,7 +511,9 @@ public sealed class DisplayManager : IDisplayManager
         if (!foundTargetActive)
         {
             var pri = liveSnapshot.Displays.FirstOrDefault(e => e.IsPrimary);
-            var rescuedAlready = rescueWindows ? WindowRescuer.RescueOffscreenWindows() : [];
+            if (!liveSnapshot.Displays.Any(e => e.IsActive && !IsLikelyVirtualDisplay(e)))
+                return Failure("无法确认活动物理屏。");
+            var rescuedAlready = rescueWindows ? Rescue() : [];
             return new SemanticRestoreResult(
                 Success: true,
                 ValidateCode: 0,
@@ -539,14 +575,13 @@ public sealed class DisplayManager : IDisplayManager
                     rescued.Add(w);
         }
 
-        var afterSnapshot = DisplayTopology.QuerySnapshot(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+        var afterSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
         bool targetStill = afterSnapshot.Displays.Any(e => e.IsActive && MatchesMarkerTarget(e, marker));
         var priAfter = afterSnapshot.Displays.FirstOrDefault(e => e.IsPrimary);
 
-        bool ok = valCode == 0 && appCode == 0 && !targetStill;
-        var status = !ok
-            ? DisplayRestoreStatus.Failed
-            : (forceOrphanStatus ? DisplayRestoreStatus.OrphanVddDeactivated : DisplayRestoreStatus.Restored);
+        bool ok = valCode == 0 && appCode == 0 && !targetStill &&
+            afterSnapshot.Displays.Any(e => e.IsActive && !IsLikelyVirtualDisplay(e));
+        var status = ok ? DisplayRestoreStatus.Restored : DisplayRestoreStatus.Failed;
 
         _logger?.Info("Display", $"Semantic restore ok={ok} status={status} persisted={persisted} ms={restoreMs} primaryHz={priAfter?.RefreshHz ?? 0} rescued={rescued.Count} targetStill={targetStill}");
 
@@ -576,71 +611,96 @@ public sealed class DisplayManager : IDisplayManager
         if (persistToDatabase)
         {
             var persistFlags = baseFlags | SET_DISPLAY_CONFIG_FLAGS.SDC_SAVE_TO_DATABASE;
-            var (pv, pa) = DisplayTopology.ValidateAndApply(paths, modes, persistFlags, apply: true);
+            var (pv, pa) = Apply(paths, modes, persistFlags);
             if (pv == 0 && pa == 0)
                 return (pv, pa, true);
 
             _logger?.Warn("Display", $"SetDisplayConfig with SDC_SAVE_TO_DATABASE failed (validate={pv}, apply={pa}); retrying without persistence.");
         }
 
-        var (v, a) = DisplayTopology.ValidateAndApply(paths, modes, baseFlags, apply: true);
+        var (v, a) = Apply(paths, modes, baseFlags);
         return (v, a, false);
     }
 
-    public RecoveryMarker? TryReadRecoveryMarker() => _markerStore.TryRead();
+    public MarkerRead TryReadRecoveryMarker() => _markerStore.TryRead();
 
-    public void WriteRecoveryMarker(RecoveryMarker marker) => _markerStore.WriteAtomic(marker);
+    public void WriteRecoveryMarker(RecoveryMarker marker, RecoveryMarker expected)
+        => _markerStore.WriteAtomic(marker, expected);
 
-    public void DeleteRecoveryMarker() => _markerStore.DeleteIfExists();
+    private static DisplayEnableResult Blocked(MarkerRead record) =>
+        new(false, false, -1, -1, null, record.Message, BlockedBy: record);
 
-    public SemanticRestoreResult? RecoverStaleMarkerIfAny()
+    private bool TryCreateSnapshot(RecoveryMarker marker)
     {
-        var marker = _markerStore.TryRead();
-        if (marker == null)
-            return null;
-
-        if (RecoveryMarkerStore.IsOwnerAlive(marker))
+        try { _markerStore.WriteAtomic(marker); return true; }
+        catch (Exception ex)
         {
-            _logger?.Warn("Display", $"Found active recovery marker owned by live PID {marker.OwnerPid}; skipping stale recovery.");
-            return null;
+            _logger?.Warn("Display", $"Snapshot not saved ({ex.GetType().Name})");
+            return false;
         }
-
-        _logger?.Warn("Display", $"Recovering stale marker from dead PID {marker.OwnerPid} ({marker.OwnerProcessName})...");
-
-        // P1-08: Only kill orphaned Sunshine if full executable path + start time strictly match our recorded private instance.
-        if (marker.SunshineManaged && marker.SunshinePid.HasValue)
-        {
-            ProcessJobObject.TryTerminateMatchingProcess(
-                marker.SunshinePid.Value,
-                marker.PrivateSunshineExePath,
-                marker.PrivateSunshineStartTimeUtc,
-                _logger);
-        }
-
-        var result = RestoreFromMarker(marker, rescueWindows: true);
-        if (result.Success)
-            _markerStore.DeleteIfExists();
-        else
-            _logger?.Error("Display", $"Stale recovery failed; keeping marker for retry: {result.Message}");
-        return result;
     }
 
-    private void TryPersistMarkerBestEffort(RecoveryMarker marker)
+    private static SemanticRestoreResult Failure(string message) =>
+        new(false, -1, -1, 0, false, 0, [], message, DisplayRestoreStatus.Failed);
+
+    internal static RecoveryMarker? ResolveLegacyTarget(RecoveryMarker marker, IReadOnlyList<DisplayEntry> all)
+    {
+        if (marker.TargetEdidMfg == 0 || marker.TargetEdidProd == 0) return null;
+        var paths = all.Where(e => MatchesMarkerTarget(e, marker))
+            .Select(e => e.MonitorDevicePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return paths.Length == 1 && !string.IsNullOrWhiteSpace(paths[0])
+            ? marker with { TargetMonitorDevicePath = paths[0] } : null;
+    }
+
+    private RecoveryMarker? ResolveTarget(RecoveryMarker marker) =>
+        string.IsNullOrWhiteSpace(marker.TargetMonitorDevicePath) ? ResolveLegacyTarget(marker, EnumerateAll()) : marker;
+
+    public int RecoverOnly()
     {
         try
         {
-            _markerStore.WriteAtomic(marker);
+            var result = RecoverStaleMarkerIfAny();
+            if (result is { Success: false }) return 1;
+            var remaining = _markerStore.TryRead();
+            return remaining.State == MarkerState.Missing ||
+                (remaining.Marker is { } owner && RecoveryMarkerStore.IsOwnerAlive(owner)) ? 0 : 1;
         }
-        catch (Exception ex)
+        catch { return 1; }
+    }
+
+    public SemanticRestoreResult? RecoverStaleMarkerIfAny()
+    {
+        lock (_lock)
         {
-            _logger?.Warn("Display", $"Failed to persist pre-activation marker (in-memory rollback still armed): {ex.Message}");
+            var record = _markerStore.TryRead();
+            if (record.Marker is not { } marker)
+                return record.State == MarkerState.Missing ? null : Failure(record.Message);
+            if (RecoveryMarkerStore.IsOwnerAlive(marker)) return null;
+            var target = ResolveTarget(marker);
+            if (target == null) return Failure("无法唯一确认虚拟屏。");
+
+            if (marker.SunshineManaged && marker.SunshinePid is > 0 and var pid)
+            {
+                try
+                {
+                    if (!_markerStore.TryRead().Matches(marker)) return Failure("显示恢复记录已变化。");
+                    using var process = Process.GetProcessById(pid);
+                    if (!process.HasExited && process.ProcessName.Equals("sunshine", StringComparison.OrdinalIgnoreCase) &&
+                        (marker.PrivateSunshineStartTimeUtc == null ||
+                        !ProcessJobObject.TryTerminateMatchingProcess(pid, marker.PrivateSunshineExePath,
+                            marker.PrivateSunshineStartTimeUtc, null) || !process.HasExited))
+                        return Failure("未能确认私有串流已停止。");
+                }
+                catch (ArgumentException) { /* Process already exited. */ }
+            }
+            return RestoreVerified(marker, target, true);
         }
     }
 
     private static bool MatchesMarkerTarget(DisplayEntry e, RecoveryMarker marker)
-        => (!string.IsNullOrEmpty(marker.TargetMonitorDevicePath) &&
+        => (!string.IsNullOrWhiteSpace(marker.TargetMonitorDevicePath) &&
             string.Equals(e.MonitorDevicePath, marker.TargetMonitorDevicePath, StringComparison.OrdinalIgnoreCase)) ||
-           (string.IsNullOrEmpty(marker.TargetMonitorDevicePath) &&
+           (string.IsNullOrWhiteSpace(marker.TargetMonitorDevicePath) &&
             e.EdidManufactureId == marker.TargetEdidMfg &&
             e.EdidProductCodeId == marker.TargetEdidProd);
 

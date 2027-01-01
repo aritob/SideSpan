@@ -99,11 +99,14 @@ public final class DiscoveryService {
         params.requiredInterfaceType = .wiredEthernet
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: "local."), using: params)
 
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self = self else { return }
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
             let hosts = results.compactMap { Self.parseResult($0, elapsedMs: elapsedMs) }
-            self.onHostsUpdated?(Self.wiredSnapshot(hosts))
+            let snapshot = Self.wiredSnapshot(hosts)
+            DispatchQueue.main.async { [weak self, weak browser] in
+                guard let self = self, let browser = browser, self.continuousBrowser === browser else { return }
+                self.onHostsUpdated?(snapshot)
+            }
         }
 
         browser.start(queue: queue)

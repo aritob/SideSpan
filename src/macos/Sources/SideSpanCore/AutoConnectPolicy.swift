@@ -5,7 +5,9 @@ public struct AutoConnectPolicy {
     public private(set) var suppressedAutoConnectUuids = Set<String>()
     public private(set) var isSystemSleepingOrWaking = false
     private var absentSince: [String: TimeInterval] = [:]
-    private var wasActive = false
+    private var awaitingObservation = Set<String>()
+    private var sleeping = false
+    public private(set) var generation: UInt64 = 0
 
     public init() {}
 
@@ -18,28 +20,58 @@ public struct AutoConnectPolicy {
     public mutating func resetSuppression() {
         suppressedAutoConnectUuids.removeAll()
         absentSince.removeAll()
+        awaitingObservation.removeAll()
     }
 
-    public mutating func willSleep(active: Bool) {
+    public mutating func release(_ uuid: String) {
+        suppressedAutoConnectUuids.remove(uuid)
+        awaitingObservation.remove(uuid)
+        absentSince.removeValue(forKey: uuid)
+    }
+
+    public mutating func willSleep() {
+        generation &+= 1
+        sleeping = true
         isSystemSleepingOrWaking = true
-        wasActive = active
         absentSince.removeAll()
+        awaitingObservation = suppressedAutoConnectUuids
     }
 
-    public func shouldResume(autoConnect: Bool) -> Bool {
-        wasActive && autoConnect
+    public mutating func didWake() -> UInt64? {
+        guard sleeping else { return nil }
+        sleeping = false
+        return generation
     }
 
-    public mutating func finishWake() {
+    public func canResume(_ token: UInt64, state: ClientState) -> Bool {
+        token == generation && !sleeping && state == .sleeping
+    }
+
+    public mutating func finishWake(_ token: UInt64) -> Bool {
+        guard token == generation, !sleeping, isSystemSleepingOrWaking else { return false }
         isSystemSleepingOrWaking = false
-        wasActive = false
+        return true
+    }
+
+    /// Only a fresh browser snapshot can confirm presence after sleep.
+    public mutating func observed(_ present: Set<String>) {
+        guard !sleeping else { return }
+        if isSystemSleepingOrWaking {
+            awaitingObservation = suppressedAutoConnectUuids.subtracting(present)
+        } else {
+            awaitingObservation.subtract(present)
+        }
     }
 
     /// Returns the next time to check a still absent host, even without a new discovery event.
     public mutating func updateHosts(_ present: Set<String>, now: TimeInterval) -> TimeInterval? {
         guard !isSystemSleepingOrWaking else { return nil }
         var next: TimeInterval?
-        for uuid in suppressedAutoConnectUuids {
+        for uuid in suppressedAutoConnectUuids where !awaitingObservation.contains(uuid) {
+            if let start = absentSince[uuid], now >= start + 3 {
+                release(uuid)
+                continue
+            }
             if present.contains(uuid) {
                 absentSince.removeValue(forKey: uuid)
                 continue
@@ -47,12 +79,7 @@ public struct AutoConnectPolicy {
             let start = absentSince[uuid] ?? now
             absentSince[uuid] = start
             let remaining = start + 3 - now
-            if remaining <= 0 {
-                suppressedAutoConnectUuids.remove(uuid)
-                absentSince.removeValue(forKey: uuid)
-            } else {
-                next = min(next ?? remaining, remaining)
-            }
+            next = min(next ?? remaining, remaining)
         }
         return next
     }

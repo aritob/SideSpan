@@ -159,6 +159,7 @@ public final class SessionCoordinator: @unchecked Sendable {
     public func connect(config: SessionConnectConfig) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        sleepConfig = nil
         attempts = 0
         endRetry()
         return begin(config)
@@ -221,6 +222,7 @@ public final class SessionCoordinator: @unchecked Sendable {
     public func disconnect() {
         lock.lock()
         defer { lock.unlock() }
+        sleepConfig = nil
         invalidate()
         endRetry()
         activeConfig = nil
@@ -229,9 +231,11 @@ public final class SessionCoordinator: @unchecked Sendable {
         setState(.idle, reason: "user_disconnect")
     }
 
-    public func handleSystemWillSleep() {
+    @discardableResult
+    public func handleSystemWillSleep() -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard [.streaming, .waitingForHostDisplay, .reconnecting].contains(currentState) else { return false }
         sleepConfig = activeConfig
         invalidate()
         endRetry()
@@ -239,6 +243,7 @@ public final class SessionCoordinator: @unchecked Sendable {
         heartbeat.sendSleepAndStop()
         display.clearDisplayImmediate(reason: "system_will_sleep")
         setState(.sleeping, reason: "system_will_sleep")
+        return true
     }
 
     private func handleHeartbeatEvent(_ evt: HeartbeatEvent) {

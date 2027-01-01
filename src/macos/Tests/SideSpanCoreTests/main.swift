@@ -94,12 +94,14 @@ private final class MockHeartbeatTransport: HeartbeatTransportProtocol {
     var sentBye = 0
     var sentSleep = 0
     var stopped = 0
+    var starts = 0
     var startedHost: String?
     var startedWidth: Int?
     var startedHeight: Int?
     var startedFps: Int?
 
     func start(host: String, port: UInt16, sessionId: String, wantStream: Bool, width: Int?, height: Int?, fps: Int?) -> Bool {
+        starts += 1
         startedHost = host
         startedWidth = width
         startedHeight = height
@@ -660,11 +662,13 @@ do {
 do {
     var policy = AutoConnectPolicy()
     policy.suppress("win")
-    policy.willSleep(active: false)
+    policy.willSleep()
+    let first = policy.didWake()!
     _ = policy.updateHosts([], now: 1)
     _ = policy.updateHosts(["win"], now: 10)
-    expect(!policy.allows("win") && !policy.shouldResume(autoConnect: true), "Idle wake stays quiet")
-    policy.finishWake()
+    expect(!policy.allows("win") && !policy.canResume(first, state: .idle), "Idle wake stays quiet")
+    _ = policy.finishWake(first)
+    policy.observed(["win"])
     _ = policy.updateHosts(["win"], now: 11)
     expect(!policy.allows("win"), "Sleep preserves manual disconnect")
     _ = policy.updateHosts([], now: 12)
@@ -676,11 +680,94 @@ do {
     policy.suppress("win")
     policy.resetSuppression()
     expect(policy.allows("win"), "Auto connect toggle permits immediate evaluation")
-    policy.willSleep(active: true)
-    expect(policy.shouldResume(autoConnect: true) && !policy.shouldResume(autoConnect: false), "Active wake respects preferences")
+    policy.willSleep()
+    let second = policy.didWake()!
+    expect(policy.canResume(second, state: .sleeping) && !policy.canResume(first, state: .sleeping), "Only current sleeping session can resume")
     expect(!policy.allows("win"), "Discovery frozen during wake")
-    policy.finishWake()
+    _ = policy.finishWake(second)
     expect(policy.allows("win"), "Discovery resumes after stabilization")
+}
+
+for arrival in [5.0, 10, 11, 15, 60] {
+    for timerFirst in [true, false] {
+        var p = AutoConnectPolicy()
+        p.suppress("A")
+        p.suppress("B")
+        p.willSleep()
+        p.observed(["B"])
+        let token = p.didWake()!
+        p.observed(["B"])
+        p.observed([])
+        if arrival < 8 { p.observed(["A"]) }
+        expect(p.finishWake(token), "Fresh stable timer")
+        _ = p.updateHosts(["B"], now: 8)
+        if arrival > 11 { _ = p.updateHosts([], now: 11) }
+        if timerFirst && arrival >= 8 { _ = p.updateHosts([], now: arrival) }
+        if arrival >= 8 { p.observed(["A"]) }
+        let now = max(8, arrival)
+        _ = p.updateHosts(["A"], now: now)
+        expect(!p.allows("A") && !p.allows("B") && p.allows("C"), "Slow wake \(arrival) timerFirst=\(timerFirst)")
+        p.observed([])
+        _ = p.updateHosts([], now: now + 1)
+        p.observed(["A"])
+        _ = p.updateHosts(["A"], now: now + 3.9)
+        expect(!p.allows("A"), "Debounce brief loss")
+        p.observed([])
+        _ = p.updateHosts([], now: now + 5)
+        if timerFirst { _ = p.updateHosts([], now: now + 8) }
+        p.observed(["A"])
+        _ = p.updateHosts(["A"], now: now + 8)
+        expect(p.allows("A") && !p.allows("B"), "Only confirmed host reconnects after real loss")
+        p.release("B")
+        expect(p.allows("B"), "Manual release clears pending observation")
+    }
+}
+
+for entry in [ClientState.waitingForHostDisplay, .streaming, .reconnecting, .idle] {
+    for action in ["restore", "disable", "cancel", "switch"] {
+        var policy = AutoConnectPolicy()
+        let hb = MockHeartbeatTransport()
+        let coord = SessionCoordinator(pairing: MockPairingClient(), heartbeat: hb, display: MockVideoDisplay(),
+            onStartStream: { _,_,_ in true }, onStopStream: {})
+        let cfg = SessionConnectConfig(hostAddress: "127.0.0.1", localInterface: "lo0", expectedHostUuid: "HOST-UUID-1")
+        if entry != .idle { coord.connect(config: cfg) }
+        if entry == .streaming {
+            hb.onEvent?(.ack(HeartbeatAck(seq: 1, vddActive: true, streamReady: true, sunshinePort: 48989,
+                httpsPort: 48984, hostUuid: "HOST-UUID-1", state: "streaming")))
+        }
+        if entry == .reconnecting { hb.onEvent?(.timeout(elapsedMs: 8000)) }
+        expect(waitUntil(1500) { coord.state == entry }, "Sleep entry \(entry)")
+        let before = hb.starts
+        var tokens: [UInt64] = []
+        for offset in [0.0, 0.5, 1.4] {
+            policy.willSleep()
+            coord.handleSystemWillSleep()
+            tokens.append(policy.didWake()!)
+            expect(policy.didWake() == nil, "No duplicate wake job at \(offset)")
+        }
+        let latest = tokens.last!
+        expect(hb.sentSleep == (entry == .idle ? 0 : 1), "One sleep packet \(entry)")
+        expect(!policy.finishWake(tokens[0]) && policy.finishWake(latest), "Stable callback isolated")
+        if action == "cancel" { coord.disconnect() }
+        if action == "disable" { coord.autoReconnectEnabled = false }
+        if action == "switch" {
+            coord.connect(config: SessionConnectConfig(hostAddress: "127.0.0.2", localInterface: "lo0", expectedHostUuid: "NEW"))
+        }
+        for token in [tokens[1], latest, tokens[0], latest] {
+            if policy.canResume(token, state: coord.state) { coord.resumeAfterWake(restore: coord.autoReconnectEnabled) }
+        }
+        let restore = entry != .idle && action == "restore"
+        let connected = restore || action == "switch"
+        expect(coord.state == (connected ? .waitingForHostDisplay : .idle) &&
+            hb.starts == before + (connected ? 1 : 0), "Final wake \(entry) \(action)")
+        if connected {
+            expect(hb.startedHost == (restore ? "127.0.0.1" : "127.0.0.2"), "Correct retained host")
+            let prior = hb.sentSleep
+            coord.handleSystemWillSleep()
+            expect(hb.sentSleep == prior + 1, "New sleep after resume")
+        }
+        coord.disconnect()
+    }
 }
 
 print("=== SUMMARY: passed=\(passedCount) failed=\(failedCount) ===")

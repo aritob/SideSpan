@@ -57,6 +57,8 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
     private HostState _state = HostState.Idle;
     private RecoveryMarker? _activeMarker;
+    private readonly HashSet<string> _protectedPaths = new(StringComparer.OrdinalIgnoreCase);
+    private string? _lastReason;
     private volatile bool _pendingStaleRecovery = true;
     private string? _activeTargetPath;
     private string? _cachedMonitorPath;
@@ -116,25 +118,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        try
-        {
-            var recovered = _displayManager.RecoverStaleMarkerIfAny();
-            if (recovered != null)
-                _logger?.Info("Coordinator", $"Startup stale recovery ok={recovered.Success} msg={recovered.Message}");
-            _pendingStaleRecovery = recovered is { Success: false };
-        }
-        catch (Exception ex)
-        {
-            _logger?.Error("Coordinator", "Startup recovery failed", ex);
-            _pendingStaleRecovery = true;
-        }
-
-        _activeMarker = _displayManager.TryReadRecoveryMarker();
-        _pendingStaleRecovery |= _activeMarker != null;
-        if (_pendingStaleRecovery)
-            SetState(HostState.Faulted, "stale_recovery_failed");
-        else
-            SetState(HostState.WaitingForMac, "coordinator_started");
+        RecoverHistory("coordinator_started");
 
         _patrolCts = new CancellationTokenSource();
         var patrolCt = _patrolCts.Token;
@@ -160,7 +144,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         }
 
         _ = await TeardownSessionAsync("host_stopping", broadcastVddLost: _vddActive, allowOrphanCleanup: false, ct);
-        SetState(HostState.Idle, "coordinator_stopped");
+        if (!_pendingStaleRecovery) SetState(HostState.Idle, "coordinator_stopped");
     }
 
     public Task<DisplayRestoreResult> RestorePrimaryAsync(CancellationToken ct = default)
@@ -184,8 +168,17 @@ public sealed class SideSpanHostCoordinator : IDisposable
         }
     }
 
-    public Task EnsurePairingHostReadyAsync(CancellationToken ct = default)
-        => _streamHost.EnsureStartedForPairingAsync(ct);
+    public async Task EnsurePairingHostReadyAsync(CancellationToken ct = default)
+    {
+        await _transitionLock.WaitAsync(ct);
+        try
+        {
+            if (_pendingStaleRecovery || _endingSession)
+                throw new InvalidOperationException("显示恢复尚未完成。");
+            await _streamHost.EnsureStartedForPairingAsync(ct);
+        }
+        finally { _transitionLock.Release(); }
+    }
 
     private Task<HeartbeatAckPayload?> OnHeartbeatReceivedAsync(HeartbeatMessageEvent evt)
     {
@@ -247,7 +240,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         await _transitionLock.WaitAsync();
         try
         {
-            if (_pendingStaleRecovery || _endingSession) return;
+            if (_pendingStaleRecovery || _endingSession || _activeMarker != null) return;
             string? suppressed = Volatile.Read(ref _suppressedSessionId);
             if (!string.IsNullOrEmpty(suppressed) && string.Equals(suppressed, triggerSessionId, StringComparison.Ordinal))
                 return;
@@ -272,18 +265,24 @@ public sealed class SideSpanHostCoordinator : IDisposable
                 RefreshHz: reqFps > 0 ? reqFps : _options.RefreshHz);
 
             var enableRes = _displayManager.EnsureVirtualDisplayActive(enableOpts);
-            if (!enableRes.Success || enableRes.TargetEntry == null)
+            if (enableRes.BlockedBy is { } conflict)
             {
-                _logger?.Error("Coordinator", $"Failed to enable virtual display: {enableRes.Message}");
-                SetState(HostState.Faulted, $"display_enable_failed:{enableRes.ValidateCode}/{enableRes.ApplyCode}");
+                BlockRecovery(conflict);
                 return;
             }
-
-            // Capture in-memory recovery marker immediately (uses pre-activation snapshot if provided).
-            var marker = enableRes.PreActivationMarker
-                ?? _displayManager.CreateMarkerForTarget(enableRes.TargetEntry, sunshineManaged: true, sunshinePid: null);
-            _activeMarker = marker;
-            TryPersistMarkerBestEffort(marker);
+            _activeMarker = enableRes.PreActivationMarker;
+            if (_activeMarker is { OwnedVddActivation: false } user)
+                _protectedPaths.Add(user.TargetMonitorDevicePath);
+            if (!enableRes.Success || enableRes.TargetEntry == null || _activeMarker == null)
+            {
+                if (_activeMarker != null)
+                    await TeardownUnlockedAsync("display_enable_failed", false, false, CancellationToken.None);
+                if (!_pendingStaleRecovery)
+                    SetState(HostState.Faulted, $"display_enable_failed:{enableRes.ValidateCode}/{enableRes.ApplyCode}");
+                return;
+            }
+            var marker = _activeMarker;
+            if (marker.OwnedVddActivation) _protectedPaths.Remove(marker.TargetMonitorDevicePath);
 
             Volatile.Write(ref _activeTargetPath, enableRes.TargetEntry.MonitorDevicePath);
             _activeWidth = (int)enableRes.TargetEntry.Width;
@@ -312,14 +311,12 @@ public sealed class SideSpanHostCoordinator : IDisposable
             {
                 _logger?.Error("Coordinator", "Private Sunshine did not stay running after activation; rolling back VDD.");
                 await TeardownUnlockedAsync("sunshine_start_failed", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None);
-                SetState(HostState.Faulted, "sunshine_start_failed");
+                if (!_pendingStaleRecovery) SetState(HostState.Faulted, "sunshine_start_failed");
                 return;
             }
 
             // Update marker with verified private Sunshine PID / full path / start time (P1-08).
-            marker = UpdateMarkerWithStreamHost(marker);
-            _activeMarker = marker;
-            TryPersistMarkerBestEffort(marker);
+            marker = PersistStreamHost(marker);
 
             // P0-01 HARD GATE: Strictly verify from THIS launch's incremental log slice that Sunshine
             // enumerated and bound the live virtual display's `{GUID}`.
@@ -334,14 +331,12 @@ public sealed class SideSpanHostCoordinator : IDisposable
             {
                 _logger?.Error("Coordinator", $"P0-01 HARD GATE blocked streamReady: could not verify live VDD GUID for '{enableRes.TargetEntry.SourceGdiName}' in current Sunshine launch log slice. Rolling back VDD.");
                 await TeardownUnlockedAsync("vdd_guid_unverified", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None);
-                SetState(HostState.Faulted, "vdd_guid_unverified");
+                if (!_pendingStaleRecovery) SetState(HostState.Faulted, "vdd_guid_unverified");
                 return;
             }
 
             // Update marker again in case Sunshine restarted during GUID rebind.
-            marker = UpdateMarkerWithStreamHost(marker);
-            _activeMarker = marker;
-            TryPersistMarkerBestEffort(marker);
+            marker = PersistStreamHost(marker);
 
             _logger?.Info("Coordinator", $"P0-01 verified VDD GUID {verifiedGuid} for {enableRes.TargetEntry.SourceGdiName} in current launch log slice (offset={_streamHost.CurrentLaunchLogOffset}).");
 
@@ -354,7 +349,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
         }
         catch (Exception ex)
         {
-            _logger?.Error("Coordinator", "Activation failed; rolling back VDD if active.", ex);
+            _logger?.Error("Coordinator", $"Activation failed ({ex.GetType().Name})");
             if (IsVddActive || _activeMarker != null || _streamHost.IsRunning)
             {
                 try { await TeardownUnlockedAsync("activation_failed", broadcastVddLost: false, allowOrphanCleanup: false, CancellationToken.None); }
@@ -362,7 +357,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             }
             Volatile.Write(ref _vddActive, false);
             Volatile.Write(ref _streamReady, false);
-            if (ex is OperationCanceledException && token.IsCancellationRequested) return;
+            if (_pendingStaleRecovery || (ex is OperationCanceledException && token.IsCancellationRequested)) return;
             SetState(HostState.Faulted, $"activation_exception:{ex.GetType().Name}");
         }
         finally
@@ -455,16 +450,11 @@ public sealed class SideSpanHostCoordinator : IDisposable
         PrivateSunshineStartTimeUtc = _streamHost.CurrentStartTimeUtc
     };
 
-    private void TryPersistMarkerBestEffort(RecoveryMarker marker)
+    private RecoveryMarker PersistStreamHost(RecoveryMarker marker)
     {
-        try
-        {
-            _displayManager.WriteRecoveryMarker(marker);
-        }
-        catch (Exception ex)
-        {
-            _logger?.Warn("Coordinator", $"Failed to persist recovery marker (in-memory marker still retained): {ex.Message}");
-        }
+        var updated = UpdateMarkerWithStreamHost(marker);
+        _displayManager.WriteRecoveryMarker(updated, marker);
+        return _activeMarker = updated;
     }
 
     private Task OnByeReceivedAsync(HeartbeatMessageEvent evt)
@@ -510,21 +500,15 @@ public sealed class SideSpanHostCoordinator : IDisposable
             if (!IsVddActive)
                 continue;
 
-            bool stillActive;
             try
             {
-                stillActive = _displayManager.IsVirtualDisplayActive(_activeTargetPath ?? _options.TargetMonitorDevicePath, _options.MatchSubstring);
+                if (!_displayManager.IsVirtualDisplayActive(_activeTargetPath ?? _options.TargetMonitorDevicePath, _options.MatchSubstring))
+                    await TeardownSessionAsync("display_gone", true, false, ct);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                _logger?.Warn("Coordinator", $"VDD patrol query error: {ex.Message}");
-                continue;
-            }
-
-            if (!stillActive)
-            {
-                _logger?.Warn("Coordinator", $"VDD vanished unexpectedly (path={_activeTargetPath})! Pushing vdd_lost and tearing down.");
-                _ = await TeardownSessionAsync("display_gone", broadcastVddLost: true, allowOrphanCleanup: false, ct);
+                _logger?.Warn("Coordinator", $"Patrol failed ({ex.GetType().Name})");
             }
         }
     }
@@ -542,25 +526,9 @@ public sealed class SideSpanHostCoordinator : IDisposable
         {
             if (_pendingStaleRecovery)
             {
-                if (reason == "manual_restore")
-                {
-                    var result = _displayManager.RecoverStaleMarkerIfAny();
-                    // A failed teardown leaves a marker owned by this still-running host.
-                    if (result == null && _activeMarker is { } marker && marker.OwnerPid == Environment.ProcessId)
-                    {
-                        result = _displayManager.RestoreFromMarker(marker, rescueWindows: true);
-                        if (result.Success)
-                            _displayManager.DeleteRecoveryMarker();
-                    }
-                    if (result is { Success: true } && _displayManager.TryReadRecoveryMarker() == null)
-                    {
-                        _activeMarker = null;
-                        _pendingStaleRecovery = false;
-                        SetState(HostState.WaitingForMac, "stale_recovered");
-                        return result.ToRestoreResult();
-                    }
-                }
-                return new DisplayRestoreResult(DisplayRestoreStatus.Failed, "上次异常退出残留的显示恢复未完成，请先点击「恢复主屏」重试后再连接", 0, false);
+                if (reason != "manual_restore")
+                    return new(DisplayRestoreStatus.Failed, "显示恢复尚未完成。", 0, false);
+                if (_activeMarker == null && !_streamHost.IsRunning) return RecoverHistory(reason);
             }
             return await TeardownUnlockedAsync(reason, broadcastVddLost, allowOrphanCleanup, ct);
         }
@@ -573,74 +541,84 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private async Task<DisplayRestoreResult> TeardownUnlockedAsync(
         string reason, bool broadcastVddLost, bool allowOrphanCleanup, CancellationToken ct)
     {
-        bool hadSessionWork = IsVddActive || IsStreamReady || _activeMarker != null || _streamHost.IsRunning;
-        if (!hadSessionWork)
+        try
         {
-            if (allowOrphanCleanup)
+            if (_activeMarker == null && !_streamHost.IsRunning && !IsVddActive && !IsStreamReady)
             {
-                var orphanRes = _displayManager.TryDeactivateOrphanVirtualDisplay(matchSubstring: _options.MatchSubstring, knownSideSpanMonitorPath: _cachedMonitorPath, rescueWindows: true);
-                if (orphanRes.Status == DisplayRestoreStatus.OrphanVddDeactivated)
+                if (!allowOrphanCleanup) return Nothing();
+                var record = _displayManager.TryReadRecoveryMarker();
+                if (record.State != MarkerState.Missing) return BlockRecovery(record);
+                var live = _displayManager.EnumerateActive();
+                _protectedPaths.RemoveWhere(path => !live.Any(e => e.IsActive &&
+                    path.Equals(e.MonitorDevicePath, StringComparison.OrdinalIgnoreCase)));
+                if (_protectedPaths.Count != 0)
+                    return new(DisplayRestoreStatus.SkippedNotOwned, "保留连接前已启用的虚拟屏。", 0, false);
+                var orphan = _displayManager.TryDeactivateOrphanVirtualDisplay(matchSubstring: _options.MatchSubstring,
+                    knownSideSpanMonitorPath: _cachedMonitorPath, rescueWindows: true);
+                if (orphan.Status == DisplayRestoreStatus.OrphanVddDeactivated)
                     SetState(HostState.WaitingForMac, $"recovered:{reason}:orphan");
-                return orphanRes;
+                return orphan;
             }
-            return new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "当前未检测到启用中的虚拟副屏，无需恢复。", 0, false);
-        }
 
-        SetState(HostState.Recovering, reason);
-        Volatile.Write(ref _streamReady, false);
-
-        if (reason == "manual_restore")
-        {
-            string? lastSid = Volatile.Read(ref _lastHeartbeatSessionId);
-            if (!string.IsNullOrWhiteSpace(lastSid))
-                Volatile.Write(ref _suppressedSessionId, lastSid);
-        }
-
-        if (broadcastVddLost)
-        {
-            await _heartbeat.BroadcastVddLostAsync(reason, ct);
-        }
-
-        // Stop Sunshine BEFORE deactivating VDD so next reconnect re-binds cleanly!
-        await _streamHost.StopAsync(graceful: reason is "mac_bye" or "mac_sleep" or "manual_restore", ct);
-
-        // Clear _vddActive BEFORE RestoreFromMarker to eliminate VddPatrolLoopAsync race logging false "VDD vanished unexpectedly".
-        Volatile.Write(ref _vddActive, false);
-
-        DisplayRestoreResult restoreResult;
-        if (_activeMarker != null)
-        {
-            var res = _displayManager.RestoreFromMarker(_activeMarker, rescueWindows: true);
-            restoreResult = res.ToRestoreResult();
-            if (res.Success)
+            Volatile.Write(ref _streamReady, false);
+            Volatile.Write(ref _vddActive, false);
+            SetState(HostState.Recovering, reason);
+            if (broadcastVddLost)
             {
-                _displayManager.DeleteRecoveryMarker();
-                _activeMarker = null;
+                try { await _heartbeat.BroadcastVddLostAsync(reason, ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    _logger?.Warn("Coordinator", $"Lost notification failed ({ex.GetType().Name})");
+                }
             }
-            else
-            {
-                _pendingStaleRecovery = true;
-                _logger?.Error("Coordinator", $"Semantic restore failed during '{reason}'; keeping marker for retry: {res.Message}");
-            }
+            await _streamHost.StopAsync(graceful: reason is "mac_bye" or "mac_sleep" or "manual_restore", ct);
+            if (_streamHost.IsRunning) return BlockRecovery();
+            if (_activeMarker == null) return RecoverHistory(reason);
+            var recordBefore = _displayManager.TryReadRecoveryMarker();
+            if (!recordBefore.Matches(_activeMarker)) return BlockRecovery(recordBefore);
+            return FinishRecovery(_displayManager.RestoreFromMarker(_activeMarker), reason);
         }
-        else if (allowOrphanCleanup)
+        catch (Exception ex)
         {
-            restoreResult = _displayManager.TryDeactivateOrphanVirtualDisplay(matchSubstring: _options.MatchSubstring, knownSideSpanMonitorPath: _cachedMonitorPath, rescueWindows: true);
+            _logger?.Error("Coordinator", $"Teardown failed ({ex.GetType().Name})");
+            return BlockRecovery();
         }
-        else
-        {
-            restoreResult = new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "无会话显示标记，已停止串流。", 0, false);
-        }
+    }
 
+    private static DisplayRestoreResult Nothing() =>
+        new(DisplayRestoreStatus.NothingToRestore, "当前无需恢复。", 0, false);
+
+    private DisplayRestoreResult RecoverHistory(string reason)
+    {
+        try { return FinishRecovery(_displayManager.RecoverStaleMarkerIfAny(), reason); }
+        catch (Exception ex)
+        {
+            _logger?.Error("Coordinator", $"Recovery failed ({ex.GetType().Name})");
+            return BlockRecovery();
+        }
+    }
+
+    private DisplayRestoreResult FinishRecovery(SemanticRestoreResult? result, string reason)
+    {
+        if (result?.ProtectedTarget is { } path) _protectedPaths.Add(path);
+        var record = _displayManager.TryReadRecoveryMarker();
+        if (result is { Success: false } || record.State != MarkerState.Missing) return BlockRecovery(record);
+        _activeMarker = null;
         Volatile.Write(ref _activeTargetPath, null);
-        _activeWidth = null;
-        _activeHeight = null;
-        _activeFps = null;
-        if (_pendingStaleRecovery)
-            SetState(HostState.Faulted, "stale_recovery_failed");
-        else
-            SetState(restoreResult.IsOk ? HostState.WaitingForMac : HostState.Faulted, $"recovered:{reason}:{restoreResult.Status}");
-        return restoreResult;
+        _activeWidth = _activeHeight = _activeFps = null;
+        _pendingStaleRecovery = false;
+        SetState(HostState.WaitingForMac, $"recovered:{reason}:{result?.Status}");
+        return result?.ToRestoreResult() ?? Nothing();
+    }
+
+    private DisplayRestoreResult BlockRecovery(MarkerRead? record = null)
+    {
+        _pendingStaleRecovery = true;
+        Volatile.Write(ref _streamReady, false);
+        Volatile.Write(ref _vddActive, false);
+        record ??= new(MarkerState.Valid);
+        SetState(HostState.Faulted, record.Reason);
+        return new(DisplayRestoreStatus.Failed, record.Message, 0, false);
     }
 
     private HeartbeatAckPayload BuildAck(long seq, bool vddActive, bool streamReady) => new(
@@ -661,8 +639,9 @@ public sealed class SideSpanHostCoordinator : IDisposable
         lock (_stateLock)
         {
             prev = _state;
-            if (prev == next)
+            if (prev == next && _lastReason == reason)
                 return;
+            _lastReason = reason;
             _state = next;
         }
         _logger?.Info("Coordinator", $"State {prev} -> {next} ({reason})");

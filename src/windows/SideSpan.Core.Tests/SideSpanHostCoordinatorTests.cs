@@ -30,6 +30,8 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
     {
         public DisplayEnableOptions? LastOptions { get; private set; }
         public bool EnableSucceeds { get; set; } = true;
+        public bool ThrowRestore, FailDelete;
+        public RecoveryMarker? FailedEnable;
         public bool RestoreSucceeds { get; set; } = true;
         public bool ThrowOnStaleRecovery { get; set; }
         public bool IsActive { get; set; }
@@ -54,11 +56,17 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
             LastOptions = options;
             EnableCalls++;
             OrderLog.Add("display_enable");
+            if (FailedEnable != null)
+            {
+                StoredMarker = FailedEnable;
+                IsActive = true;
+                return new(false, false, 87, -1, null, "verification failed", false, FailedEnable);
+            }
             if (!EnableSucceeds)
                 return new DisplayEnableResult(false, false, 87, -1, null, "failed");
             IsActive = true;
             var target = MakeTarget();
-            var pre = CreateMarkerForTarget(target, sunshineManaged: true, sunshinePid: null);
+            var pre = StoredMarker = CreateMarkerForTarget(target, sunshineManaged: true, sunshinePid: null);
             return new DisplayEnableResult(true, false, 0, 0, target, "ok", WasOwnedBySession: true, PreActivationMarker: pre);
         }
 
@@ -69,9 +77,11 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         {
             RestoreCalls++;
             OrderLog.Add("display_restore");
+            if (ThrowRestore) throw new InvalidOperationException();
             if (!RestoreSucceeds)
                 return new SemanticRestoreResult(false, 0, 87, 50, true, 165.04, [], "restore_failed", DisplayRestoreStatus.Failed, false);
-            IsActive = false;
+            IsActive = !marker.OwnedVddActivation;
+            DeleteRecoveryMarker();
             return new SemanticRestoreResult(true, 0, 0, 50, false, 165.04, [], "ok", DisplayRestoreStatus.Restored, true);
         }
 
@@ -84,9 +94,9 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
             return new DisplayRestoreResult(DisplayRestoreStatus.OrphanVddDeactivated, "已关闭残留虚拟副屏。", 0, true);
         }
 
-        public RecoveryMarker? TryReadRecoveryMarker() => StoredMarker;
-        public void WriteRecoveryMarker(RecoveryMarker marker) { StoredMarker = marker; OrderLog.Add("marker_write"); }
-        public void DeleteRecoveryMarker() { StoredMarker = null; OrderLog.Add("marker_delete"); }
+        public MarkerRead TryReadRecoveryMarker() => new(StoredMarker == null ? MarkerState.Missing : MarkerState.Valid, StoredMarker);
+        public void WriteRecoveryMarker(RecoveryMarker marker, RecoveryMarker expected) { StoredMarker = marker; OrderLog.Add("marker_write"); }
+        public void DeleteRecoveryMarker() { if (FailDelete) throw new IOException(); StoredMarker = null; OrderLog.Add("marker_delete"); }
 
         public SemanticRestoreResult? RecoverStaleMarkerIfAny()
         {
@@ -166,11 +176,12 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
             }
         }
 
+        public bool IgnoreStop { get; set; }
         public Task StopAsync(bool graceful = true, CancellationToken ct = default)
         {
             StopCalls++;
             _orderLog.Add("sunshine_stop");
-            IsRunning = false;
+            if (!IgnoreStop) IsRunning = false;
             return Task.CompletedTask;
         }
 
@@ -238,13 +249,308 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
             await Task.Delay(15);
     }
 
+    [Theory]
+    [InlineData("bye", true)]
+    [InlineData("bye", false)]
+    [InlineData("timeout", true)]
+    [InlineData("timeout", false)]
+    [InlineData("gone", true)]
+    [InlineData("gone", false)]
+    [InlineData("manual", true)]
+    [InlineData("delete", false)]
+    public async Task RuntimeFailureKeepsSnapshotAndPatrol(string trigger, bool throws)
+    {
+        var display = new FakeDisplayManager();
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(display, new FakeStreamHost(display.OrderLog, NewLogPath()), hb,
+            new CoordinatorOptions("HOST", VddPollInterval: TimeSpan.FromMilliseconds(40)));
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true, "A");
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        Assert.True(coord.IsStreamReady);
+        var original = display.StoredMarker;
+        Assert.NotNull(original);
+        display.ThrowRestore = throws;
+        display.FailDelete = trigger == "delete";
+        display.RestoreSucceeds = display.FailDelete;
+        if (trigger == "gone") display.IsActive = false;
+        else if (trigger == "timeout") await hb.SendTimeoutAsync();
+        else if (trigger == "manual") Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+        else await hb.SendByeAsync();
+        await WaitUntilAsync(() => coord.State == HostState.Faulted);
+        Assert.Equal(HostState.Faulted, coord.State);
+        foreach (var id in new[] { "A", "B" })
+        {
+            var ack = await hb.SendHbAsync(2, true, id);
+            Assert.False(ack!.VddActive || ack.StreamReady);
+        }
+        Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Same(original, display.StoredMarker);
+        Assert.Equal(1, display.EnableCalls);
+        display.ThrowRestore = display.FailDelete = false;
+        display.RestoreSucceeds = true;
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Null(display.StoredMarker);
+        int count = display.RestoreCalls;
+        int lost = hb.VddLostReasons.Count(s => s == "display_gone");
+        await hb.SendHbAsync(1, true, "C");
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        Assert.True(coord.IsStreamReady);
+        display.IsActive = false;
+        await WaitUntilAsync(() => coord.State == HostState.WaitingForMac);
+        Assert.Equal(count + 1, display.RestoreCalls);
+        Assert.Equal(lost + 1, hb.VddLostReasons.Count(s => s == "display_gone"));
+        await coord.StopAsync();
+        Assert.Equal(HostState.Idle, coord.State);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedActivationRollsBackBeforeRetry(bool owned)
+    {
+        var display = new FakeDisplayManager { RestoreSucceeds = false };
+        var target = FakeDisplayManager.MakeTarget();
+        var original = display.FailedEnable = display.CreateMarkerForTarget(target, true, null) with
+        {
+            OwnedVddActivation = owned, ModifiedPreExistingTarget = !owned,
+            PreExistingTargetMode = owned ? null : DisplayModeSnapshot.From(target)
+        };
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(display, new FakeStreamHost(display.OrderLog, NewLogPath()), hb, new CoordinatorOptions("HOST"));
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true, "A");
+        await WaitUntilAsync(() => coord.State == HostState.Faulted);
+        Assert.Equal(1, display.RestoreCalls);
+        Assert.False((await hb.SendHbAsync(2, true, "B"))!.StreamReady);
+        Assert.Same(original, display.StoredMarker);
+        Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+        display.RestoreSucceeds = true;
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Null(display.StoredMarker);
+        Assert.Equal(!owned, display.IsActive);
+        if (!owned)
+        {
+            for (int i = 0; i < 2; i++)
+                Assert.Equal(DisplayRestoreStatus.SkippedNotOwned, (await coord.RestorePrimaryAsync()).Status);
+            Assert.Equal(0, display.OrphanCleanupCalls);
+        }
+    }
+
+    [Fact]
+    public async Task TruncatedMarkerBlocksStartup()
+    {
+        var path = Path.Combine(_tempDir, "broken.json");
+        File.WriteAllText(path, "{");
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(new DisplayManager(new RecoveryMarkerStore(path)),
+            new FakeStreamHost([], NewLogPath()), hb, new CoordinatorOptions("HOST"));
+        await coord.StartAsync();
+        Assert.Equal(HostState.Faulted, coord.State);
+        Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal("{", File.ReadAllText(path));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("{")]
+    [InlineData("[]")]
+    public async Task CorruptHistoryNeverFallsThroughToOrphanCleanup(string json)
+    {
+        var path = Path.Combine(_tempDir, "record.json");
+        File.WriteAllText(path, json);
+        var store = new RecoveryMarkerStore(path);
+        var manager = new DisplayManager(store);
+        for (int restart = 0; restart < 2; restart++)
+        {
+            Assert.Equal(MarkerState.Damaged, store.TryRead().State);
+            Assert.Equal(1, manager.RecoverOnly());
+            var hb = new FakeHeartbeat();
+            using var coord = new SideSpanHostCoordinator(manager, new FakeStreamHost([], NewLogPath()), hb, new CoordinatorOptions("HOST"));
+            await coord.StartAsync();
+            for (int i = 0; i < 3; i++)
+                Assert.Equal("faulted", (await hb.SendHbAsync(i, true, "A"))!.State);
+            Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+            Assert.NotNull(manager.EnsureVirtualDisplayActive(new()).BlockedBy);
+            await coord.StopAsync();
+            Assert.Equal(json, File.ReadAllText(path));
+        }
+    }
+
+    [Fact]
+    public async Task LockedHistoryRecoversOnlyAfterUnlock()
+    {
+        var path = Path.Combine(_tempDir, "record.json");
+        var store = new RecoveryMarkerStore(path);
+        var primary = FakeDisplayManager.MakeTarget("primary") with { FriendlyName = "LCD", IsPrimary = true };
+        var manager = new DisplayManager(store) { Query = _ => new([primary], [], []), Rescue = () => [] };
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+        Assert.Equal(0, manager.RecoverOnly());
+        var marker = DisplayManager.BuildMarkerFromSnapshot([], FakeDisplayManager.MakeTarget("absent-test-target"), true, false, null)
+            with { OwnerPid = int.MaxValue };
+        store.WriteAtomic(marker);
+        var bytes = File.ReadAllBytes(path);
+        using var coord = new SideSpanHostCoordinator(manager, new FakeStreamHost([], NewLogPath()), new FakeHeartbeat(), new CoordinatorOptions("HOST"));
+        using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Equal(MarkerState.Unreadable, store.TryRead().State);
+            Assert.Equal(1, manager.RecoverOnly());
+            await coord.StartAsync();
+            Assert.Equal(HostState.Faulted, coord.State);
+            Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+        }
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+        Assert.Equal(HostState.WaitingForMac, coord.State);
+    }
+
+    [Fact]
+    public void SnapshotIdentityAndLegacySelection()
+    {
+        var target = FakeDisplayManager.MakeTarget();
+        var marker = DisplayManager.BuildMarkerFromSnapshot([], target, true, false, null);
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "record.json"));
+        Assert.Equal(MarkerState.Unreadable, RecoveryMarkerStore.Read(() => throw new UnauthorizedAccessException()).State);
+        store.WriteAtomic(marker);
+        var manager = new DisplayManager(store);
+        Assert.Equal(0, manager.RecoverOnly());
+        Assert.NotNull(manager.EnsureVirtualDisplayActive(new()).BlockedBy);
+        var changed = marker with { TargetMonitorDevicePath = "other" };
+        Assert.Throws<IOException>(() => store.WriteAtomic(changed));
+        Assert.Throws<IOException>(() => store.WriteAtomic(changed, marker));
+        Assert.True(store.TryRead().Matches(marker));
+        store.WriteAtomic(marker with { SunshinePid = 123 }, marker);
+        Assert.Throws<IOException>(() => store.Delete(marker));
+        Assert.Throws<IOException>(() => store.WriteAtomic(marker, marker));
+        Assert.Equal(123, store.TryRead().Marker!.SunshinePid);
+        var legacy = marker with { TargetMonitorDevicePath = "" };
+        var node = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(legacy))!.AsObject();
+        node.Remove("OwnedVddActivation");
+        File.WriteAllText(store.MarkerPath, node.ToJsonString());
+        Assert.True(store.TryRead().Marker!.OwnedVddActivation);
+        Assert.NotNull(DisplayManager.ResolveLegacyTarget(legacy, [target, target]));
+        Assert.Null(DisplayManager.ResolveLegacyTarget(legacy, [target, FakeDisplayManager.MakeTarget("other")]));
+        Assert.False(RecoveryMarkerStore.IsValid(legacy with { TargetEdidMfg = 0, TargetEdidProd = 0 }));
+        Assert.False(RecoveryMarkerStore.IsValid(marker with { OwnedVddActivation = false, ModifiedPreExistingTarget = true }));
+        Assert.False(RecoveryMarkerStore.IsValid(marker with { PreExistingTargetMode = DisplayModeSnapshot.From(target) }));
+        var bad = new RecoveryMarkerStore(Path.Combine(store.MarkerPath, "child"));
+        Assert.Equal(MarkerState.Unreadable, bad.TryRead().State);
+        Assert.ThrowsAny<IOException>(() => bad.WriteAtomic(marker));
+    }
+
+    [Theory]
+    [InlineData("all_failed")]
+    [InlineData("missing")]
+    [InlineData("throws")]
+    [InlineData("save_failed")]
+    public void PreExistingRollbackVerifiesLiveMode(string fault)
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "test.json"));
+        var primary = FakeDisplayManager.MakeTarget("main") with { FriendlyName = "LCD", IsPrimary = true };
+        var user = FakeDisplayManager.MakeTarget() with { PathIndex = 1, SourceId = 1, Rotation = 2, Scaling = 3 };
+        var paths = new Windows.Win32.Devices.Display.DISPLAYCONFIG_PATH_INFO[2];
+        paths[1].sourceInfo.id = 1;
+        int calls = 0;
+        bool recovering = false;
+        var current = user;
+        var manager = new DisplayManager(store)
+        {
+            Query = _ =>
+            {
+                if (fault == "save_failed") Directory.CreateDirectory(store.MarkerPath + ".lock");
+                if (calls > 0 && !recovering)
+                {
+                    if (fault == "throws") throw new InvalidOperationException();
+                    return new([primary], [paths[0]], []);
+                }
+                return new([primary, current], paths, []);
+            },
+            Apply = (_, _, _) =>
+            {
+                calls++;
+                Assert.Equal(MarkerState.Valid, store.TryRead().State);
+                if (!recovering && fault == "all_failed") return (87, -1);
+                current = recovering ? user : user with { Rotation = 1, Scaling = 1 };
+                return (0, 0);
+            }
+        };
+        var result = manager.EnsureVirtualDisplayActive(new());
+        Assert.False(result.Success);
+        if (fault == "save_failed")
+        {
+            Assert.Equal(0, calls);
+            Assert.NotNull(result.BlockedBy);
+            return;
+        }
+        var marker = result.PreActivationMarker!;
+        Assert.True(store.TryRead().Matches(marker));
+        Assert.False(marker.OwnedVddActivation);
+        Assert.True(marker.ModifiedPreExistingTarget);
+        Assert.True(marker.PreExistingTargetMode!.Matches(user));
+        recovering = true;
+        var before = calls;
+        Assert.True(manager.RestoreFromMarker(marker, false).Success);
+        Assert.Equal(before + (fault == "all_failed" ? 0 : 1), calls);
+        Assert.Equal(user, current);
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+    }
+
+    [Fact]
+    public async Task StopMustBeConfirmedAndSnapshotUnchangedBeforeRestoring()
+    {
+        var display = new FakeDisplayManager();
+        var hb = new FakeHeartbeat();
+        var stream = new FakeStreamHost(display.OrderLog, NewLogPath()) { IgnoreStop = true };
+        using var coord = new SideSpanHostCoordinator(display, stream, hb, new CoordinatorOptions("HOST"));
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true, "A");
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        Assert.True(coord.IsStreamReady);
+        var original = display.StoredMarker!;
+        await hb.SendByeAsync();
+        Assert.Equal(HostState.Faulted, coord.State);
+        Assert.Equal(0, display.RestoreCalls);
+        stream.IgnoreStop = false;
+        display.StoredMarker = original with { StartedAtUtc = original.StartedAtUtc.AddSeconds(1) };
+        Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal(0, display.RestoreCalls);
+        display.StoredMarker = original;
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal(1, display.RestoreCalls);
+    }
+
+    [Fact]
+    public void DeleteRetryChecksOriginalModeBeforeReapplying()
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "mode.json"));
+        var target = FakeDisplayManager.MakeTarget() with { PathIndex = 1, SourceId = 1 };
+        var marker = DisplayManager.BuildMarkerFromSnapshot([target], target, false, false, null)
+            with { ModifiedPreExistingTarget = true, PreExistingTargetMode = DisplayModeSnapshot.From(target) };
+        store.WriteAtomic(marker);
+        var primary = FakeDisplayManager.MakeTarget("primary") with { FriendlyName = "LCD", IsPrimary = true };
+        var current = target with { Rotation = 2 };
+        int applies = 0;
+        var manager = new DisplayManager(store)
+        {
+            Query = _ => new([primary, current], new Windows.Win32.Devices.Display.DISPLAYCONFIG_PATH_INFO[2], []),
+            Apply = (_, _, _) => { applies++; current = target; return (0, 0); }
+        };
+        using (File.Open(store.MarkerPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.Throws<IOException>(() => manager.RestoreFromMarker(marker, false));
+        Assert.True(store.TryRead().Matches(marker));
+        Assert.True(manager.RestoreFromMarker(marker, false).Success);
+        Assert.Equal(1, applies);
+    }
+
     [Fact]
     public void DeadOwnerMarkerBlocksActivationBeforeTopologyChanges()
     {
         var path = Path.Combine(_tempDir, "recovery-marker.json");
         var store = new RecoveryMarkerStore(path);
         var marker = DisplayManager.BuildMarkerFromSnapshot([], FakeDisplayManager.MakeTarget(), true, false, null)
-            with { OwnerPid = 0 };
+            with { OwnerPid = int.MaxValue };
         store.WriteAtomic(marker);
         var before = File.ReadAllBytes(path);
         var manager = new DisplayManager(store);

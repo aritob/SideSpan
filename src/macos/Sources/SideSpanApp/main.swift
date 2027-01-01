@@ -27,12 +27,11 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
     private var autoPolicy = AutoConnectPolicy()
     private var absenceCheck: DispatchWorkItem?
     private var wakeCheck: DispatchWorkItem?
-    private var wakeGeneration = 0
+    private var resumeCheck: DispatchWorkItem?
     private var currentUuid = ""
     private var pairingTask: Task<Void, Never>?
     private var pairingGeneration: UInt64 = 0
     private var wakeObserver: NSObjectProtocol?
-    private var wasActiveBeforeSleep = false
 
     private func cancelPairing() {
         pairingGeneration &+= 1
@@ -123,15 +122,16 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self = self else { return }
-            self.wasActiveBeforeSleep = [.streaming, .waitingForHostDisplay, .reconnecting].contains(self.coordinator.state)
-            self.wakeGeneration += 1
             self.wakeCheck?.cancel()
+            self.resumeCheck?.cancel()
             self.absenceCheck?.cancel()
-            self.autoPolicy.willSleep(active: self.wasActiveBeforeSleep)
-            self.logger.info("AutoConnect", "Sleep active=\(self.wasActiveBeforeSleep)")
+            self.autoPolicy.willSleep()
+            self.discovery.stopContinuousBrowse()
+            self.discoveredHosts = []
             self.cancelPairing()
-            guard self.wasActiveBeforeSleep else { return }
-            self.coordinator.handleSystemWillSleep()
+            let active = self.coordinator.handleSystemWillSleep()
+            self.logger.info("AutoConnect", "Sleep active=\(active) generation=\(self.autoPolicy.generation)")
+            guard active else { return }
             self.displayWindow.hideDisplay()
         }
 
@@ -139,21 +139,24 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self = self else { return }
-            let generation = self.wakeGeneration
+            guard let generation = self.autoPolicy.didWake() else { return }
+            self.logger.info("AutoConnect", "Wake generation=\(generation) state=\(self.coordinator.state)")
+            self.discovery.startContinuousBrowse()
             self.wakeCheck?.cancel()
             let check = DispatchWorkItem { [weak self] in
-                guard let self = self, self.wakeGeneration == generation else { return }
-                self.autoPolicy.finishWake()
+                guard let self = self, self.autoPolicy.finishWake(generation) else { return }
                 self.logger.info("AutoConnect", "Wake stable state=\(self.coordinator.state) suppressed=\(self.autoPolicy.suppressedAutoConnectUuids.count)")
                 self.refreshAutoConnect()
             }
             self.wakeCheck = check
             DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: check)
-            guard self.wasActiveBeforeSleep else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self = self, self.wakeGeneration == generation, self.coordinator.state == .sleeping else { return }
-                self.coordinator.resumeAfterWake(restore: self.autoPolicy.shouldResume(autoConnect: self.prefs.preferences.autoConnect))
+            guard self.autoPolicy.canResume(generation, state: self.coordinator.state) else { return }
+            let resume = DispatchWorkItem { [weak self] in
+                guard let self = self, self.autoPolicy.canResume(generation, state: self.coordinator.state) else { return }
+                self.coordinator.resumeAfterWake(restore: self.prefs.preferences.autoConnect)
             }
+            self.resumeCheck = resume
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: resume)
         }
         _ = try? pairing.loadIdentity()
         discovery.startContinuousBrowse()
@@ -376,7 +379,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
                     self.displayWindow.present(mode: self.prefs.preferences.displayModePreset, width: effW, height: effH)
                 } else if state == .idle || state == .sleeping || state == .faulted || state == .reconnecting {
                     self.displayWindow.hideDisplay()
-                    if state != .sleeping && !self.isTerminating {
+                    if state != .sleeping && reason != "wake" && !self.isTerminating {
                         self.statusWindow.showWindow(nil)
                         self.statusWindow.window?.makeKeyAndOrderFront(nil)
                         NSApp.activate(ignoringOtherApps: true)
@@ -386,15 +389,15 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         discovery.onHostsUpdated = { [weak self] hosts in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.discoveredHosts = hosts
-                self.statusWindow.updateHosts(hosts)
-                if self.coordinator.state == .idle, let first = hosts.first {
-                    self.updateUIState(.idle, detail: "有线 \(first.interfaceName) · 已发现 \(first.serviceName)")
-                }
-                self.refreshAutoConnect()
+            guard let self = self else { return }
+            self.discoveredHosts = hosts
+            self.autoPolicy.observed(Set(hosts.map(\.uuid)))
+            self.logger.info("AutoConnect", "Wired hosts=\(hosts.count) suppressed=\(self.autoPolicy.suppressedAutoConnectUuids.count)")
+            self.statusWindow.updateHosts(hosts)
+            if self.coordinator.state == .idle, let first = hosts.first {
+                self.updateUIState(.idle, detail: "有线 \(first.interfaceName) · 已发现 \(first.serviceName)")
             }
+            self.refreshAutoConnect()
         }
     }
 
@@ -508,6 +511,7 @@ final class SideSpanAppDelegate: NSObject, NSApplicationDelegate {
         let normAddr = ScopeNormalizer.normalizeHostAddress(addr, localInterface: host.interfaceName)
         cancelPairing()
         if coordinator.state != .idle { coordinator.disconnect() }
+        autoPolicy.release(host.uuid)
         currentUuid = host.uuid
         let gen = pairingGeneration
         if host.uuid.isEmpty {

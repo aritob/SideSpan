@@ -274,10 +274,16 @@ public partial class App : Application
             return await _coordinator.RestorePrimaryAsync();
         if (!_isIsolated && _displayManager != null)
         {
-            var stale = _displayManager.RecoverStaleMarkerIfAny();
-            if (stale != null)
-                return stale.ToRestoreResult();
-            return _displayManager.TryDeactivateOrphanVirtualDisplay(knownSideSpanMonitorPath: _settingsStore?.LoadOrCreate().CachedVddMonitorPath, rescueWindows: true);
+            try
+            {
+                var stale = _displayManager.RecoverStaleMarkerIfAny();
+                if (stale != null) return stale.ToRestoreResult();
+                var record = _displayManager.TryReadRecoveryMarker();
+                if (record.State != MarkerState.Missing)
+                    return new(DisplayRestoreStatus.Failed, record.Message, 0, false);
+                return _displayManager.TryDeactivateOrphanVirtualDisplay(knownSideSpanMonitorPath: _settingsStore?.LoadOrCreate().CachedVddMonitorPath, rescueWindows: true);
+            }
+            catch { return new(DisplayRestoreStatus.Failed, "显示恢复失败，请检查记录或导出诊断。", 0, false); }
         }
         return new DisplayRestoreResult(DisplayRestoreStatus.NothingToRestore, "当前未检测到启用中的虚拟副屏，无需恢复。", 0, false);
     }

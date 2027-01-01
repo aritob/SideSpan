@@ -311,16 +311,20 @@ public sealed class StreamHostController : IStreamHostController
                     try { await proc.WaitForExitAsync(waitCts.Token); } catch { }
                 }
             }
+            if (!proc.HasExited) throw new IOException("Private Sunshine is still running");
             _logger?.Info("StreamHost", $"Stopped private Sunshine pid={proc.Id}.");
         }
         finally
         {
-            proc.Exited -= OnProcessExited;
-            proc.Dispose();
-            _process = null;
-            _activeOutputName = null;
-            _currentExePath = null;
-            _currentStartTimeUtc = null;
+            if (proc.HasExited)
+            {
+                proc.Exited -= OnProcessExited;
+                proc.Dispose();
+                _process = null;
+                _activeOutputName = null;
+                _currentExePath = null;
+                _currentStartTimeUtc = null;
+            }
             _stoppingIntentionally = false;
         }
     }
