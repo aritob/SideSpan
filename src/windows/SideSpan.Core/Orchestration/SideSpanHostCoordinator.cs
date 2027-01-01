@@ -116,23 +116,21 @@ public sealed class SideSpanHostCoordinator : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        SemanticRestoreResult? recovered;
         try
         {
-            recovered = _displayManager.RecoverStaleMarkerIfAny();
+            var recovered = _displayManager.RecoverStaleMarkerIfAny();
+            if (recovered != null)
+                _logger?.Info("Coordinator", $"Startup stale recovery ok={recovered.Success} msg={recovered.Message}");
+            _pendingStaleRecovery = recovered is { Success: false };
         }
         catch (Exception ex)
         {
             _logger?.Error("Coordinator", "Startup recovery failed", ex);
-            _activeMarker = _displayManager.TryReadRecoveryMarker();
-            SetState(HostState.Faulted, "stale_recovery_failed");
-            return Task.CompletedTask;
+            _pendingStaleRecovery = true;
         }
-        if (recovered != null)
-            _logger?.Info("Coordinator", $"Startup stale recovery ok={recovered.Success} msg={recovered.Message}");
 
         _activeMarker = _displayManager.TryReadRecoveryMarker();
-        _pendingStaleRecovery = recovered is { Success: false } || _activeMarker != null;
+        _pendingStaleRecovery |= _activeMarker != null;
         if (_pendingStaleRecovery)
             SetState(HostState.Faulted, "stale_recovery_failed");
         else
@@ -232,7 +230,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
 
         lock (_stateLock)
         {
-            if (!_endingSession && (_activationTask == null || _activationTask.IsCompleted))
+            if (!_endingSession && !_pendingStaleRecovery && (_activationTask == null || _activationTask.IsCompleted))
             {
                 _activationCts?.Dispose();
                 _activationCts = new CancellationTokenSource();
@@ -547,11 +545,18 @@ public sealed class SideSpanHostCoordinator : IDisposable
                 if (reason == "manual_restore")
                 {
                     var result = _displayManager.RecoverStaleMarkerIfAny();
+                    // A failed teardown leaves a marker owned by this still-running host.
+                    if (result == null && _activeMarker is { } marker && marker.OwnerPid == Environment.ProcessId)
+                    {
+                        result = _displayManager.RestoreFromMarker(marker, rescueWindows: true);
+                        if (result.Success)
+                            _displayManager.DeleteRecoveryMarker();
+                    }
                     if (result is { Success: true } && _displayManager.TryReadRecoveryMarker() == null)
                     {
                         _activeMarker = null;
-                        SetState(HostState.WaitingForMac, "stale_recovered");
                         _pendingStaleRecovery = false;
+                        SetState(HostState.WaitingForMac, "stale_recovered");
                         return result.ToRestoreResult();
                     }
                 }
@@ -614,6 +619,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
             }
             else
             {
+                _pendingStaleRecovery = true;
                 _logger?.Error("Coordinator", $"Semantic restore failed during '{reason}'; keeping marker for retry: {res.Message}");
             }
         }
@@ -630,7 +636,10 @@ public sealed class SideSpanHostCoordinator : IDisposable
         _activeWidth = null;
         _activeHeight = null;
         _activeFps = null;
-        SetState(restoreResult.IsOk ? HostState.WaitingForMac : HostState.Faulted, $"recovered:{reason}:{restoreResult.Status}");
+        if (_pendingStaleRecovery)
+            SetState(HostState.Faulted, "stale_recovery_failed");
+        else
+            SetState(restoreResult.IsOk ? HostState.WaitingForMac : HostState.Faulted, $"recovered:{reason}:{restoreResult.Status}");
         return restoreResult;
     }
 

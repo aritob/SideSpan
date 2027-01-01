@@ -31,6 +31,7 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         public DisplayEnableOptions? LastOptions { get; private set; }
         public bool EnableSucceeds { get; set; } = true;
         public bool RestoreSucceeds { get; set; } = true;
+        public bool ThrowOnStaleRecovery { get; set; }
         public bool IsActive { get; set; }
         public bool HasOrphanVdd { get; set; }
         public int EnableCalls { get; private set; }
@@ -62,7 +63,7 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         }
 
         public RecoveryMarker CreateMarkerForTarget(DisplayEntry target, bool sunshineManaged, int? sunshinePid)
-            => new("PRIMARY", ["PRIMARY"], target.MonitorDevicePath, target.EdidManufactureId, target.EdidProductCodeId, 100, "test", DateTimeOffset.UtcNow, sunshineManaged, sunshinePid, OwnedVddActivation: true);
+            => new("PRIMARY", ["PRIMARY"], target.MonitorDevicePath, target.EdidManufactureId, target.EdidProductCodeId, Environment.ProcessId, System.Diagnostics.Process.GetCurrentProcess().ProcessName, DateTimeOffset.UtcNow, sunshineManaged, sunshinePid, OwnedVddActivation: true);
 
         public SemanticRestoreResult RestoreFromMarker(RecoveryMarker marker, bool rescueWindows = true)
         {
@@ -91,6 +92,8 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         {
             if (StoredMarker == null) return null;
             StaleRecoverCalls++;
+            if (ThrowOnStaleRecovery) throw new IOException("Injected startup recovery failure");
+            if (StoredMarker.OwnerPid == Environment.ProcessId) return null;
             if (!RestoreSucceeds) return RestoreFromMarker(StoredMarker);
             StoredMarker = null;
             return new SemanticRestoreResult(true, 0, 0, 40, false, 165.04, [], "stale_recovered", DisplayRestoreStatus.Restored, true);
@@ -250,10 +253,69 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public async Task StartupRecoveryExceptionBlocksConnectionsUntilRetryAndKeepsPatrolRunning()
+    {
+        var display = new FakeDisplayManager { ThrowOnStaleRecovery = true };
+        var original = display.CreateMarkerForTarget(FakeDisplayManager.MakeTarget(), false, null) with { OwnerPid = 0 };
+        display.StoredMarker = original;
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(display, new FakeStreamHost(display.OrderLog, NewLogPath()), hb,
+            new CoordinatorOptions("HOST", VddPollInterval: TimeSpan.FromMilliseconds(40)));
+        await coord.StartAsync();
+        Assert.Equal(HostState.Faulted, coord.State);
+        var ack = await hb.SendHbAsync(1, true, "blocked");
+        Assert.Equal("faulted", ack!.State);
+        Assert.False(ack.VddActive || ack.StreamReady);
+        Assert.Equal(0, display.EnableCalls);
+        Assert.Same(original, display.StoredMarker);
+
+        display.ThrowOnStaleRecovery = false;
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Null(display.StoredMarker);
+        Assert.Equal(HostState.WaitingForMac, coord.State);
+        await hb.SendHbAsync(1, true, "fresh");
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        display.IsActive = false;
+        await WaitUntilAsync(() => hb.VddLostReasons.Contains("display_gone") && coord.State == HostState.WaitingForMac);
+    }
+
+    [Fact]
+    public async Task FailedDisconnectPreservesCurrentOwnerMarkerUntilManualRecoverySucceeds()
+    {
+        var display = new FakeDisplayManager { RestoreSucceeds = false };
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(display, new FakeStreamHost(display.OrderLog, NewLogPath()), hb,
+            new CoordinatorOptions("HOST"));
+        await coord.StartAsync();
+        Assert.True((await WaitForStreamingAckAsync(hb)).StreamReady);
+        var original = display.StoredMarker!;
+        Assert.Equal(Environment.ProcessId, original.OwnerPid);
+        await hb.SendByeAsync();
+        Assert.Equal(HostState.Faulted, coord.State);
+        var ack = await hb.SendHbAsync(1, true, "blocked");
+        Assert.Equal("faulted", ack!.State);
+        Assert.False(ack.VddActive || ack.StreamReady);
+        Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Same(original, display.StoredMarker);
+        Assert.Equal(1, display.EnableCalls);
+        Assert.Equal(2, display.RestoreCalls);
+        Assert.DoesNotContain("marker_delete", display.OrderLog);
+
+        display.RestoreSucceeds = true;
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal(3, display.RestoreCalls);
+        Assert.Null(display.StoredMarker);
+        Assert.Equal(HostState.WaitingForMac, coord.State);
+        await hb.SendHbAsync(1, true, "fresh");
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        Assert.Equal(2, display.EnableCalls);
+    }
+
+    [Fact]
     public async Task FailedRecoveryPreservesMarkerAcrossRestartUntilManualRetry()
     {
         var display = new FakeDisplayManager { RestoreSucceeds = false };
-        display.StoredMarker = display.CreateMarkerForTarget(FakeDisplayManager.MakeTarget(), false, null);
+        display.StoredMarker = display.CreateMarkerForTarget(FakeDisplayManager.MakeTarget(), false, null) with { OwnerPid = 0 };
         var original = System.Text.Json.JsonSerializer.Serialize(display.StoredMarker);
         for (int pass = 0; pass < 2; pass++)
         {
