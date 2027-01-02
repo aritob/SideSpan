@@ -25,6 +25,10 @@ public sealed class DisplayManager : IDisplayManager
         = (paths, modes, flags) => DisplayTopology.ValidateAndApply(paths, modes, flags, apply: true);
     internal Func<IReadOnlyList<RescuedWindow>> Rescue { get; init; } = () => WindowRescuer.RescueOffscreenWindows();
 
+    internal Func<DisplayEntry, IReadOnlyList<RescuedWindow>> RescueMonitor { get; init; } = screen =>
+        WindowRescuer.RescueWindowsOnMonitorRect(screen.PositionX, screen.PositionY,
+            screen.PositionX + (int)screen.Width, screen.PositionY + (int)screen.Height);
+
     public DisplayManager(AppPaths paths, DiagnosticLogger? logger = null)
         : this(new RecoveryMarkerStore(paths.RecoveryMarkerPath), logger) { }
 
@@ -139,35 +143,51 @@ public sealed class DisplayManager : IDisplayManager
                 return Blocked(prior);
 
             var matcher = BuildMatcher(options.TargetMonitorDevicePath, options.MatchSubstring);
-            var activeSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
-            if (!activeSnapshot.HasKnownActiveTargets)
-                return Blocked(prior) with { Message = "无法确认活动显示路径，请恢复主屏后重试。" };
-            var allSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
-            if (!allSnapshot.HasKnownActiveTargets)
-                return Blocked(prior) with { Message = "无法确认活动显示路径，请恢复主屏后重试。" };
+            DisplayEntry? existingActive = null;
+            DisplayEnableResult Unverified() => new(false, false, -1, -1, null,
+                "无法确认活动显示路径，布局未改动。请点击「恢复主屏」复查。",
+                PreExistingTargetPath: existingActive?.MonitorDevicePath, NeedsTargetReview: true);
 
-            var existingActive = DisplayTopology.SelectTargetCandidate(activeSnapshot.Paths, activeSnapshot, matcher);
-            bool ownedBySession = existingActive == null;
-
-            var basePaths = activeSnapshot.Paths;
-            var baseModes = activeSnapshot.Modes;
-
-            // If target is already active at a different resolution/Hz, exclude its old path using the SAME atomic snapshot.
-            if (existingActive != null)
+            DisplaySnapshot activeSnapshot, allSnapshot;
+            DISPLAYCONFIG_PATH_INFO[] basePaths;
+            DISPLAYCONFIG_MODE_INFO[] baseModes;
+            DisplayEntry? plannedTarget;
+            try
             {
-                var keepBaseIndices = Enumerable.Range(0, activeSnapshot.Displays.Count)
-                    .Where(i => !string.Equals(activeSnapshot.Displays[i].MonitorDevicePath, existingActive.MonitorDevicePath, StringComparison.OrdinalIgnoreCase));
-                (basePaths, baseModes) = DisplayTopology.CloneKeepingIndices(activeSnapshot, keepBaseIndices);
+                activeSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+                // Keep positive evidence even if a different active path is unidentified.
+                existingActive = DisplayTopology.SelectTargetCandidate(activeSnapshot.Paths, activeSnapshot,
+                    e => e.IsActive && !string.IsNullOrWhiteSpace(e.MonitorDevicePath) && matcher(e));
+                if (!activeSnapshot.HasKnownActiveTargets) return Unverified();
+                allSnapshot = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS);
+                if (!SameActivePaths(activeSnapshot, allSnapshot)) return Unverified();
+
+                basePaths = activeSnapshot.Paths;
+                baseModes = activeSnapshot.Modes;
+                if (existingActive != null)
+                {
+                    var keep = Enumerable.Range(0, activeSnapshot.Displays.Count)
+                        .Where(i => !string.Equals(activeSnapshot.Displays[i].MonitorDevicePath,
+                            existingActive.MonitorDevicePath, StringComparison.OrdinalIgnoreCase));
+                    (basePaths, baseModes) = DisplayTopology.CloneKeepingIndices(activeSnapshot, keep);
+                }
+                plannedTarget = DisplayTopology.SelectTargetCandidate(basePaths, allSnapshot, matcher);
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn("Display", $"Pre-activation query failed ({ex.GetType().Name})");
+                return Unverified();
             }
 
-            var plannedTarget = DisplayTopology.SelectTargetCandidate(basePaths, allSnapshot, matcher);
+            bool ownedBySession = existingActive == null;
             if (plannedTarget is not { TargetAvailable: true } || string.IsNullOrWhiteSpace(plannedTarget.MonitorDevicePath))
-                return new DisplayEnableResult(false, false, -1, -1, null, "目标虚拟屏不可用或缺少设备路径。");
+                return existingActive != null || plannedTarget?.IsActive == true ? Unverified() :
+                    new DisplayEnableResult(false, false, -1, -1, null, "目标虚拟屏不可用或缺少设备路径。");
 
             string exactTargetPath = plannedTarget.MonitorDevicePath;
             bool ExactTarget(DisplayEntry e) => string.Equals(e.MonitorDevicePath, exactTargetPath, StringComparison.OrdinalIgnoreCase);
-            if (existingActive != null && !ExactTarget(existingActive))
-                return new DisplayEnableResult(false, false, -1, -1, null, "显示拓扑已变化，请重试。");
+            if (plannedTarget.IsActive != (existingActive != null) || (existingActive != null && !ExactTarget(existingActive)))
+                return Unverified();
 
             // Idempotency guard: if target virtual display is ALREADY active at matching mode, skip SetDisplayConfig.
             if (existingActive != null &&
@@ -361,6 +381,30 @@ public sealed class DisplayManager : IDisplayManager
         return result with { ProtectedTarget = target.OwnedVddActivation ? null : target.TargetMonitorDevicePath };
     }
 
+    private static bool SameActivePaths(DisplaySnapshot active, DisplaySnapshot all) =>
+        active.HasKnownActiveTargets && all.HasKnownActiveTargets &&
+        active.Displays.Where(e => e.IsActive).Select(e => e.MonitorDevicePath)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase)
+            .SetEquals(all.Displays.Where(e => e.IsActive).Select(e => e.MonitorDevicePath));
+
+    // No layout was applied. This pass can protect a screen, never remove one.
+    public DisplayRestoreResult ReviewActiveTargets(HashSet<string> protectedPaths, string? matchSubstring)
+    {
+        lock (_lock)
+        {
+            var active = Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ONLY_ACTIVE_PATHS);
+            if (!active.HasKnownActiveTargets ||
+                !SameActivePaths(active, Query(QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS)))
+                return new(DisplayRestoreStatus.TargetUnverified, "显示路径仍无法确认，请点击「恢复主屏」重试。", 0, false);
+
+            var matcher = BuildMatcher(null, matchSubstring);
+            foreach (var screen in active.Displays.Where(e => e.IsActive && matcher(e)))
+                protectedPaths.Add(screen.MonitorDevicePath);
+            return CheckOrphanProtection(active, protectedPaths) ??
+                new(DisplayRestoreStatus.NothingToRestore, "已复查显示布局，无需恢复。", 0, false);
+        }
+    }
+
     internal static DisplayRestoreResult? CheckOrphanProtection(DisplaySnapshot live, HashSet<string>? protectedPaths)
     {
         if (!live.HasKnownActiveTargets)
@@ -413,7 +457,7 @@ public sealed class DisplayManager : IDisplayManager
             if (rescueWindows)
             {
                 foreach (var vdd in activeVirtuals)
-                    rescued.AddRange(WindowRescuer.RescueWindowsOnMonitorRect(vdd.PositionX, vdd.PositionY, vdd.PositionX + (int)vdd.Width, vdd.PositionY + (int)vdd.Height));
+                    rescued.AddRange(RescueMonitor(vdd));
             }
 
             var keepIndices = Enumerable.Range(0, liveSnapshot.Displays.Count)
@@ -577,11 +621,7 @@ public sealed class DisplayManager : IDisplayManager
             var targetLive = liveSnapshot.Displays.FirstOrDefault(e => MatchesMarkerTarget(e, marker));
             if (targetLive != null && targetLive.Width > 0 && targetLive.Height > 0)
             {
-                rescued.AddRange(WindowRescuer.RescueWindowsOnMonitorRect(
-                    targetLive.PositionX,
-                    targetLive.PositionY,
-                    targetLive.PositionX + (int)targetLive.Width,
-                    targetLive.PositionY + (int)targetLive.Height));
+                rescued.AddRange(RescueMonitor(targetLive));
             }
         }
 

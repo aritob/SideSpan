@@ -87,6 +87,9 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
             return new SemanticRestoreResult(true, 0, 0, 50, false, 165.04, [], "ok", DisplayRestoreStatus.Restored, true);
         }
 
+        public DisplayRestoreResult ReviewActiveTargets(HashSet<string> protectedPaths, string? matchSubstring)
+            => throw new NotSupportedException("Use the real display manager for target review tests");
+
         public DisplayRestoreResult TryDeactivateOrphanVirtualDisplay(string? exactTargetPath = null, string? matchSubstring = null, string? knownSideSpanMonitorPath = null, bool rescueWindows = true, HashSet<string>? protectedPaths = null)
         {
             if (protectedPaths is { Count: > 0 } &&
@@ -792,7 +795,148 @@ public sealed class SideSpanHostCoordinatorTests : IDisposable
         };
         var result = dm.EnsureVirtualDisplayActive(new());
         Assert.Equal(!active, result.Success);
+        Assert.Equal(active, result.NeedsTargetReview);
+        if (active) Assert.Equal(VddPath, result.PreExistingTargetPath);
         Assert.Equal(active ? MarkerState.Missing : MarkerState.Valid, store.TryRead().State);
+    }
+
+    [Theory]
+    [InlineData("active", false, false)]
+    [InlineData("active", true, true)]
+    [InlineData("all", false, true)]
+    [InlineData("all", true, false)]
+    [InlineData("throw_active", true, false)]
+    [InlineData("throw_all", true, true)]
+    [InlineData("unavailable", false, false)]
+    [InlineData("unavailable", false, true)]
+    [InlineData("switch", false, true)]
+    [InlineData("switch", false, false)]
+    public async Task BeforeSnapshotFailurePreservesOwnership(string fault, bool retryDuringFault, bool cached)
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "before.json"));
+        var user = FakeDisplayManager.MakeTarget() with
+        {
+            PathIndex = 1, SourceId = 1, Width = 1920, Height = 1080, PositionX = -1080, Rotation = 2, Scaling = 3
+        };
+        var other = Physical with { PathIndex = 2, SourceId = 2, MonitorDevicePath = "second", IsPrimary = false };
+        var current = user;
+        bool failing = true, removed = false;
+        int applies = 0, rescues = 0;
+        var dm = new DisplayManager(store)
+        {
+            Query = flags =>
+            {
+                if (removed) return Snapshot(Physical, other);
+                bool all = flags == Windows.Win32.Devices.Display.QUERY_DISPLAY_CONFIG_FLAGS.QDC_ALL_PATHS;
+                if (failing && fault == (all ? "throw_all" : "throw_active")) throw new IOException();
+                var screen = failing ? fault switch
+                {
+                    "active" when !all => Unknown,
+                    "all" when all => Unknown,
+                    "switch" when all => user with { MonitorDevicePath = "alternate" },
+                    "unavailable" when all => user with { TargetAvailable = false },
+                    _ => current
+                } : current;
+                var snapshot = Snapshot(Physical, screen, other);
+                snapshot.Paths[1].sourceInfo.id = 1;
+                snapshot.Paths[2].sourceInfo.id = 2;
+                return snapshot;
+            },
+            Apply = (paths, _, _) =>
+            {
+                applies++;
+                if (paths.Length == 2) { removed = true; return (0, 0); }
+                Assert.Equal(3, paths.Length);
+                Assert.Contains(paths, p => p.sourceInfo.id == 2);
+                current = applies == 1 ? user with { Width = 2560, Height = 1600, Rotation = 1, Scaling = 1, PositionX = 2560 } : user;
+                return (0, 0);
+            },
+            Rescue = () => { rescues++; return []; },
+            RescueMonitor = _ => { rescues++; return []; }
+        };
+        var stream = new FakeStreamHost([], NewLogPath());
+        var hb = new FakeHeartbeat();
+        using var coord = new SideSpanHostCoordinator(dm, stream, hb,
+            new CoordinatorOptions("HOST", CachedVddMonitorPath: cached ? VddPath : null));
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true, "A");
+        await WaitUntilAsync(() => coord.State == HostState.Faulted);
+        Assert.Equal(HostState.Faulted, coord.State);
+        if (retryDuringFault)
+        {
+            var blocked = await coord.RestorePrimaryAsync();
+            Assert.False(blocked.IsOk);
+            Assert.Equal(HostState.Faulted, coord.State);
+            var ack = await hb.SendHbAsync(2, true, "B");
+            Assert.False(ack!.VddActive || ack.StreamReady);
+        }
+        failing = false;
+        var first = await coord.RestorePrimaryAsync();
+        var second = await coord.RestorePrimaryAsync();
+        Assert.True(first.Status == DisplayRestoreStatus.SkippedNotOwned &&
+            second.Status == DisplayRestoreStatus.SkippedNotOwned,
+            $"{first.Status} -> {second.Status}, persisted={second.PersistedToDatabase}, Apply={applies}, rescue={rescues}");
+        Assert.Equal(HostState.WaitingForMac, coord.State);
+        Assert.Equal(0, applies);
+        Assert.Equal(0, rescues);
+        Assert.Equal(0, stream.StartCalls);
+        Assert.Empty(hb.PushedAcks);
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+        await hb.SendHbAsync(1, true, "C");
+        await WaitUntilAsync(() => coord.IsStreamReady);
+        Assert.True(coord.IsStreamReady);
+        Assert.Equal(VddPath, coord.ActiveTargetMonitorPath);
+        Assert.False(store.TryRead().Marker!.OwnedVddActivation);
+        Assert.True((await coord.RestorePrimaryAsync()).IsOk);
+        Assert.Equal(user, current);
+        Assert.Equal(DisplayRestoreStatus.SkippedNotOwned, (await coord.RestorePrimaryAsync()).Status);
+        Assert.Equal(2, applies);
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+    }
+
+    [Theory]
+    [InlineData("conflict")]
+    [InlineData("corrupt")]
+    [InlineData("locked")]
+    public async Task BeforeSnapshotReviewChecksDiskFirstAndReleasesPhysicalOnly(string fault)
+    {
+        var store = new RecoveryMarkerStore(Path.Combine(_tempDir, "review.json"));
+        var other = DisplayManager.BuildMarkerFromSnapshot([Physical], FakeDisplayManager.MakeTarget("other"), true, false, null);
+        int queries = 0, mutations = 0;
+        bool unknown = true;
+        var dm = new DisplayManager(store)
+        {
+            Query = _ => { queries++; return unknown ? Snapshot(Physical, Unknown) : Snapshot(Physical); },
+            Apply = (_, _, _) => { mutations++; return (0, 0); },
+            Rescue = () => { mutations++; return []; },
+            RescueMonitor = _ => { mutations++; return []; }
+        };
+        var hb = new FakeHeartbeat();
+        var stream = new FakeStreamHost([], NewLogPath());
+        using var coord = new SideSpanHostCoordinator(dm, stream, hb, new CoordinatorOptions("HOST"));
+        await coord.StartAsync();
+        await hb.SendHbAsync(1, true, "A");
+        await WaitUntilAsync(() => coord.State == HostState.Faulted);
+        Assert.Equal(HostState.Faulted, coord.State);
+        Assert.Equal(MarkerState.Missing, store.TryRead().State);
+        int before = queries;
+        if (fault == "corrupt") File.WriteAllText(store.MarkerPath, "{");
+        else store.WriteAtomic(other);
+        var bytes = File.ReadAllBytes(store.MarkerPath);
+        using (var held = fault == "locked" ? File.Open(store.MarkerPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null)
+        {
+            Assert.False((await coord.RestorePrimaryAsync()).IsOk);
+            Assert.Equal(HostState.Faulted, coord.State);
+            Assert.Equal(before, queries);
+        }
+        Assert.Equal(bytes, File.ReadAllBytes(store.MarkerPath));
+        File.Delete(store.MarkerPath); // simulate external owner resolving the record
+        Assert.Equal(DisplayRestoreStatus.TargetUnverified, (await coord.RestorePrimaryAsync()).Status);
+        unknown = false;
+        Assert.Equal(DisplayRestoreStatus.NothingToRestore, (await coord.RestorePrimaryAsync()).Status);
+        Assert.Equal(HostState.WaitingForMac, coord.State);
+        Assert.Equal(0, mutations);
+        Assert.Equal(0, stream.StartCalls);
     }
 
     [Fact]

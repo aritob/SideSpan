@@ -59,6 +59,7 @@ public sealed class SideSpanHostCoordinator : IDisposable
     private RecoveryMarker? _activeMarker;
     private readonly HashSet<string> _protectedPaths = new(StringComparer.OrdinalIgnoreCase);
     private string? _lastReason;
+    private bool _needsTargetReview;
     private volatile bool _pendingStaleRecovery = true;
     private string? _activeTargetPath;
     private string? _cachedMonitorPath;
@@ -267,6 +268,12 @@ public sealed class SideSpanHostCoordinator : IDisposable
             var enableRes = _displayManager.EnsureVirtualDisplayActive(enableOpts);
             if (enableRes.PreExistingTargetPath is { } existing)
                 _protectedPaths.Add(existing);
+            if (enableRes.NeedsTargetReview)
+            {
+                _needsTargetReview = true;
+                BlockTargetReview();
+                return;
+            }
             if (enableRes.BlockedBy is { } conflict)
             {
                 BlockRecovery(conflict, enableRes.SnapshotSaveFailed ? "snapshot_save_failed" : null);
@@ -600,12 +607,32 @@ public sealed class SideSpanHostCoordinator : IDisposable
         if (result?.ProtectedTarget is { } path) _protectedPaths.Add(path);
         var record = _displayManager.TryReadRecoveryMarker();
         if (result is { Success: false } || record.State != MarkerState.Missing) return BlockRecovery(record);
+        DisplayRestoreResult? review = null;
+        if (_needsTargetReview)
+        {
+            try { review = _displayManager.ReviewActiveTargets(_protectedPaths, _options.MatchSubstring); }
+            catch (Exception ex)
+            {
+                _logger?.Warn("Coordinator", $"Target review failed ({ex.GetType().Name})");
+                return BlockTargetReview();
+            }
+            if (!review.IsOk) return BlockTargetReview();
+            var after = _displayManager.TryReadRecoveryMarker();
+            if (after.State != MarkerState.Missing) return BlockRecovery(after);
+            _needsTargetReview = false;
+        }
         _activeMarker = null;
         Volatile.Write(ref _activeTargetPath, null);
         _activeWidth = _activeHeight = _activeFps = null;
         _pendingStaleRecovery = false;
         SetState(HostState.WaitingForMac, $"recovered:{reason}:{result?.Status}");
-        return result?.ToRestoreResult() ?? Nothing();
+        return review ?? result?.ToRestoreResult() ?? Nothing();
+    }
+
+    private DisplayRestoreResult BlockTargetReview()
+    {
+        BlockRecovery(reason: "target_review_required");
+        return new(DisplayRestoreStatus.TargetUnverified, "无法确认活动显示路径，请点击「恢复主屏」复查。", 0, false);
     }
 
     private DisplayRestoreResult BlockRecovery(MarkerRead? record = null, string? reason = null)
